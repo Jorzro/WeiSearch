@@ -16,7 +16,7 @@ https://github.com/user-attachments/assets/2e5af73f-2be3-4376-80db-13886d458935
 
 ## 安装
 
-**macOS 14+**
+支持 macOS。
 
 1. 在仓库顶部选择 **Code → Download ZIP**，解压后双击 `安装 WeiSearch.command`。如果 macOS 提示安装命令行工具，确认后继续。
 2. 按提示完成 Agent 配置和飞书授权。首次启动会自动检测本机 Agent CLI 和 `lark-cli`，复用已就绪的工具。
