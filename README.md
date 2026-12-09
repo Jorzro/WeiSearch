@@ -4,9 +4,11 @@ WeiSearch 是一款原生 macOS 搜索工具。在一个搜索框里查找本地
 
 ## 产品演示
 
-[![WeiSearch 演示封面，点击观看视频](./media/WeiSearch-preview.jpg)](./media/WeiSearch.mp4)
+43 秒演示涵盖打开飞书原页、在访达定位文件，以及勾选资料后交给 Agent。
 
-[观看 43 秒演示（MP4）](./media/WeiSearch.mp4)，了解如何打开飞书原页、在访达定位文件，以及勾选资料后交给 Agent。
+https://github.com/user-attachments/assets/2e5af73f-2be3-4376-80db-13886d458935
+
+[下载 MP4](./media/WeiSearch.mp4)
 
 ## 安装
 
