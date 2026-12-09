@@ -1,0 +1,592 @@
+import AppKit
+import PDFKit
+import SwiftUI
+import UniformTypeIdentifiers
+
+private struct MaterialView: NSViewRepresentable {
+    func makeNSView(context:Context) -> NSVisualEffectView {
+        let v=NSVisualEffectView();v.blendingMode = .behindWindow;v.material = .hudWindow;v.state = .active
+        return v
+    }
+    func updateNSView(_ v:NSVisualEffectView,context:Context) {}
+}
+
+struct GlassPanel<Content:View>: View {
+    @ObservedObject var prefs: Preferences
+    @Environment(\.accessibilityReduceTransparency) private var reduce
+    let content: Content
+    init(prefs:Preferences,@ViewBuilder content:()->Content){self.prefs=prefs;self.content=content()}
+    var body: some View {
+        GeometryReader { geo in
+            let shape=RoundedRectangle(cornerRadius:21,style:.continuous)
+            ZStack {
+                if !reduce { MaterialView().opacity(0.28+prefs.opacity*0.55) }
+                if reduce { Color(red:0.1,green:0.14,blue:0.2) }
+                LinearGradient(colors:[prefs.color.opacity(0.15),Color(red:0.055,green:0.08,blue:0.15).opacity(0.30+prefs.opacity*0.53),Color(red:0.14,green:0.16,blue:0.26).opacity(0.22+prefs.opacity*0.54)],startPoint:.topLeading,endPoint:.bottomTrailing)
+                content
+            }.frame(width:geo.size.width,height:geo.size.height)
+            .clipShape(shape)
+            .overlay { shape.strokeBorder(LinearGradient(colors:[.white.opacity(0.9),prefs.color.opacity(0.43),.white.opacity(0.12),Color(red:0.82,green:0.78,blue:1).opacity(0.78)],startPoint:.topLeading,endPoint:.bottomTrailing),lineWidth:1.3).allowsHitTesting(false) }
+            .overlay { shape.strokeBorder(RadialGradient(colors:[.white.opacity(0.86),.clear],center:UnitPoint(x:0.18,y:0),startRadius:1,endRadius:110),lineWidth:1.8).allowsHitTesting(false) }
+        }.preferredColorScheme(.dark).foregroundStyle(.white)
+    }
+}
+
+struct ToolButton: View {
+    let title: String
+    let symbol: String
+    var tint: NSColor = .white
+    let action: () -> Void
+    @State private var hovered = false
+
+    var body: some View {
+        Control(title:title,symbol:symbol,tint:tint,action:action)
+            .frame(width:27,height:28)
+            .background(Color.white.opacity(hovered ? 0.16 : 0.065),in:RoundedRectangle(cornerRadius:7))
+            .onHover { hovered = $0 }
+            .buttonHint(title)
+    }
+
+    private struct Control: NSViewRepresentable {
+        let title: String
+        let symbol: String
+        let tint: NSColor
+        let action: () -> Void
+
+        final class Coordinator: NSObject {
+            var action: () -> Void = {}
+            @objc func performAction() { action() }
+        }
+        func makeCoordinator() -> Coordinator { Coordinator() }
+        func makeNSView(context:Context) -> NSButton {
+            let button = NSButton(title:"",target:context.coordinator,action:#selector(Coordinator.performAction))
+            button.isBordered = false
+            button.imagePosition = .imageOnly
+            return button
+        }
+        func updateNSView(_ button:NSButton,context:Context) {
+            if button.accessibilityLabel() != title || button.image == nil {
+                button.image = NSImage(systemSymbolName:symbol,accessibilityDescription:title)?
+                    .withSymbolConfiguration(.init(pointSize:13,weight:.semibold))
+                button.setAccessibilityHelp(title)
+                button.setAccessibilityLabel(title)
+            }
+            button.contentTintColor = tint
+            button.isEnabled = context.environment.isEnabled
+            context.coordinator.action = action
+        }
+    }
+}
+
+private struct IconActionMenu: NSViewRepresentable {
+    let title: String
+    let symbol: String
+    let items: [(String, () -> Void)]
+
+    final class Coordinator: NSObject {
+        var actions: [() -> Void] = []
+        @objc func choose(_ item:NSMenuItem) {
+            guard actions.indices.contains(item.tag) else { return }
+            actions[item.tag]()
+        }
+    }
+    func makeCoordinator() -> Coordinator { Coordinator() }
+    func makeNSView(context:Context) -> NSPopUpButton {
+        let button = NSPopUpButton(frame:.zero,pullsDown:true)
+        button.isBordered = false
+        button.imagePosition = .imageOnly
+        (button.cell as? NSPopUpButtonCell)?.arrowPosition = .noArrow
+        button.addItem(withTitle:title)
+        button.item(at:0)?.image = NSImage(systemSymbolName:symbol,accessibilityDescription:title)
+        for (index,item) in items.enumerated() {
+            button.addItem(withTitle:item.0)
+            let entry = button.lastItem
+            entry?.tag = index
+            entry?.target = context.coordinator
+            entry?.action = #selector(Coordinator.choose(_:))
+        }
+        button.setAccessibilityHelp(title)
+        button.setAccessibilityLabel(title)
+        return button
+    }
+    func updateNSView(_ button:NSPopUpButton,context:Context) {
+        context.coordinator.actions = items.map { $0.1 }
+    }
+}
+
+private struct MainAction: ButtonStyle {
+    @Environment(\.isEnabled) private var enabled
+    var tone: Color
+    func makeBody(configuration:Configuration) -> some View {
+        configuration.label.font(.system(size:13,weight:.semibold)).foregroundStyle(Color(red:0.06,green:0.11,blue:0.17))
+            .padding(.horizontal,16).padding(.vertical,8)
+            .background(LinearGradient(colors:[.white,tone],startPoint:.topLeading,endPoint:.bottomTrailing),in:RoundedRectangle(cornerRadius:10))
+            .opacity(enabled ? (configuration.isPressed ? 0.75 : 1) : 0.48)
+    }
+}
+struct ComposerView: View {
+    @ObservedObject var model: DeskModel
+    @ObservedObject var input: WidgetInput
+    @ObservedObject var prefs: Preferences
+    let fitContent: (CGFloat) -> Void
+    @FocusState private var focus: Bool
+    @State private var drop = false
+    @State private var addPage = false
+    var body:some View {
+        GlassPanel(prefs:prefs) {
+            VStack(alignment:.leading,spacing:6) {
+                HStack(spacing:5) {
+                    Image(systemName:"magnifyingglass").foregroundStyle(prefs.color).padding(.trailing,2)
+                    TextField("搜索飞书与本地资料",text:$input.query).textFieldStyle(.plain)
+                        .font(.system(size:15,weight:.medium)).focused($focus).onSubmit { model.search() }
+                        .accessibilityLabel("搜索问题").frame(minWidth:64,maxWidth:.infinity)
+                    WebSearchButton(model: model, prefs: prefs)
+                    IconActionMenu(title:"添加资料",symbol:"plus.circle",items:[
+                        ("选择图片…", {input.chooseImages()}),
+                        ("添加网页摘录…", {addPage=true})
+                    ]).frame(width:26,height:28).buttonHint("添加资料")
+                    ToolButton(title:input.isListening ? "结束语音输入" : "语音输入",symbol:input.isListening ? "stop.circle.fill":"mic",tint:input.isListening ? .systemRed:.white){input.toggleVoice()}
+                    Divider().frame(height:17).padding(.horizontal,1)
+                    ToolButton(title:"展开半屏",symbol:"arrow.up.left.and.arrow.down.right"){model.showResults()}
+                }
+                SearchAttachments(input: input, editingPage: $addPage)
+            }.padding(.horizontal,13).padding(.vertical,8)
+                .fixedSize(horizontal:false,vertical:true)
+                .onGeometryChange(for:CGFloat.self) { $0.size.height } action: { fitContent($0) }
+        }.overlay { if drop { RoundedRectangle(cornerRadius:21).strokeBorder(prefs.color,lineWidth:2) } }
+        .onDrop(of:[UTType.fileURL.identifier],isTargeted:$drop){ providers in
+            for provider in providers { _=provider.loadObject(ofClass:URL.self) { url,_ in if let url{Task{@MainActor in input.addImages([url])}} } }
+            return !providers.isEmpty
+        }
+        .popover(isPresented: $addPage) {
+            WebExcerptEditor(input: input) { addPage = false }
+        }
+        .onAppear {focus=true}
+        .onChange(of: focus && !addPage, initial: true) { _, active in input.composerSearchFocused = active }
+        .onDisappear { input.composerSearchFocused = false }
+        .onReceive(NotificationCenter.default.publisher(for:Notification.Name("WeiSearchFocus"))) {_ in focus=true}
+    }
+}
+
+private struct SearchAttachments: View {
+    @ObservedObject var input: WidgetInput
+    @Binding var editingPage: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            if !input.images.isEmpty || !input.pageContext.isEmpty {
+                ScrollView(.horizontal) {
+                    HStack(spacing: 6) {
+                        ForEach(input.images, id: \.self) { image in
+                            HStack(spacing: 5) {
+                                Label(input.imageTitle(image), systemImage: "photo").lineLimit(1)
+                                removeButton("移除图片") { input.removeImage(image) }
+                            }
+                            .padding(5)
+                            .background(.white.opacity(0.09), in: RoundedRectangle(cornerRadius: 6))
+                        }
+                        if !input.pageContext.isEmpty {
+                            let excerpt = WebExcerpt(input.pageContext)
+                            HStack(spacing: 5) {
+                                Button { editingPage = true } label: {
+                                    Label(excerpt.lines.first ?? excerpt.link?.host ?? "网页摘录", systemImage: "doc.plaintext")
+                                        .lineLimit(1).frame(maxWidth: 145)
+                                }
+                                .buttonStyle(.plain).help("编辑网页摘录").accessibilityLabel("编辑网页摘录")
+                                removeButton("移除网页摘录") { input.pageContext = ""; input.notice = "" }
+                            }
+                            .padding(5)
+                            .background(.white.opacity(0.09), in: RoundedRectangle(cornerRadius: 6))
+                        }
+                    }.font(.caption)
+                }.scrollIndicators(.hidden)
+            }
+            if !input.notice.isEmpty {
+                Text(input.notice).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+            }
+        }
+    }
+
+    private func removeButton(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) { Image(systemName: "xmark.circle.fill") }
+            .buttonStyle(.plain).accessibilityLabel(title).buttonHint(title)
+    }
+}
+
+private struct WebExcerptEditor: View {
+    let input: WidgetInput
+    let close: () -> Void
+    @State private var text: String
+
+    init(input: WidgetInput, close: @escaping () -> Void) {
+        self.input = input
+        self.close = close
+        _text = State(initialValue: input.pageContext)
+    }
+    private var trimmed: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("网页摘录").font(.headline)
+            Text("粘贴网页中的相关段落，可另起一行附上原链接。")
+                .font(.callout).foregroundStyle(.secondary)
+            TextEditor(text: $text).font(.body).frame(width: 320, height: 100)
+                .accessibilityLabel("网页摘录")
+            HStack {
+                Spacer()
+                Button("取消", action: close).keyboardShortcut(.cancelAction)
+                Button("保存") {
+                    input.pageContext = trimmed
+                    input.notice = ""
+                    close()
+                }.disabled(trimmed.isEmpty)
+            }
+        }.padding(14)
+    }
+}
+
+private struct PDFLocation: NSViewRepresentable {
+    let url:URL, label:String
+    func makeNSView(context:Context)->PDFView {let v=PDFView();v.autoScales=true;return v}
+    func updateNSView(_ v:PDFView,context:Context) {
+        if v.document?.documentURL != url {v.document=PDFDocument(url:url)}
+        if let range=label.range(of:#"\d+"#,options:.regularExpression), let n=Int(label[range]),n>0,let p=v.document?.page(at:n-1){v.go(to:p)}
+    }
+}
+private struct FileCopyMenu: View {
+    let copyFile: () -> Void
+    let copyPath: () -> Void
+    @State private var hovered = false
+
+    var body: some View {
+        IconActionMenu(title:"复制",symbol:"doc.on.doc",items:[
+            ("复制文件",copyFile),
+            ("复制文件路径",copyPath)
+        ])
+        .frame(width:28,height:28)
+        .background(.white.opacity(hovered ? 0.17 : 0.07),in:RoundedRectangle(cornerRadius:7))
+        .onHover { hovered = $0 }
+        .buttonHint("复制")
+    }
+}
+
+struct TaskReferenceButton: View {
+    let hit: SearchHit
+    let included: Bool
+    let action: () -> Void
+    let enabled: Bool
+
+    var body: some View {
+        Button(action: action) {
+            Label(included ? "已带入" : "带入任务", systemImage: included ? "checkmark" : "plus")
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+        .foregroundStyle(included ? Color.accentColor : Color.primary)
+        .disabled(!enabled)
+        .accessibilityLabel((included ? "从任务移除 " : "带入任务 ") + hit.title)
+        .help(included ? "从任务移除" : "在创建任务时自动勾选")
+    }
+}
+
+struct ResultsView: View {
+    private enum Source { case cloud, local, web }
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ObservedObject var model: DeskModel
+    @ObservedObject var input: WidgetInput
+    @ObservedObject var prefs: Preferences
+    @State private var fileActionFeedback: String?
+    @State private var collapsedSources: Set<Source> = []
+    @State private var hoveredSource: Source?
+    @FocusState private var searchFocused: Bool
+    @State private var editingPage = false
+    private var secondary: Color { Color.white.opacity(0.76) }
+    var body:some View {
+        GlassPanel(prefs:prefs) {
+            VStack(alignment:.leading,spacing:0){
+                HStack {
+                    if model.stage == .results {
+                        Label("搜索结果",systemImage:"paperplane.circle.fill").foregroundStyle(prefs.color)
+                    } else {
+                        Button {model.back()} label:{Label(model.backTitle,systemImage:"chevron.left").padding(.horizontal,5).frame(minHeight:28).contentShape(Rectangle())}.buttonStyle(.plain).help("返回"+model.backTitle).disabled(model.isSending)
+                    }
+                    Spacer()
+                    if model.stage == .source, let hit = model.source {
+                        taskReferenceButton(hit)
+                    }
+                    if model.stage == .results && !model.context.images.isEmpty {
+                        Label("已附 \(model.context.images.count) 张图片",systemImage:"photo").font(.caption).foregroundStyle(secondary)
+                    }
+                    Button {model.showComposer()} label:{Label("最小化",systemImage:"rectangle.compress.vertical").padding(.horizontal,5).frame(minHeight:28).contentShape(Rectangle())}
+                        .buttonStyle(.plain).buttonHint("最小化为搜索框（⌘M）").accessibilityLabel("最小化为搜索框")
+                }.font(.callout).padding(.horizontal,25).padding(.top,20)
+                switch model.stage {
+                case .results: searchContent
+                case .prepare: prepareContent
+                case .source: sourceContent
+                }
+            }
+        }
+    }
+    private var searchContent:some View {
+        VStack(alignment:.leading,spacing:0) {
+            HStack(spacing:9) {
+                Image(systemName:"magnifyingglass").foregroundStyle(prefs.color)
+                TextField("搜索飞书与本地资料",text:$input.query).textFieldStyle(.plain)
+                    .font(.system(size:16)).accessibilityLabel("半屏搜索问题")
+                    .focused($searchFocused).onSubmit { model.search() }
+                WebSearchButton(model: model, prefs: prefs)
+            }.padding(9).background(Color.black.opacity(0.25),in:RoundedRectangle(cornerRadius:10))
+                .padding(.horizontal,25).padding(.top,12)
+            SearchAttachments(input: input, editingPage: $editingPage).padding(.horizontal,25)
+            if !model.context.question.isEmpty {
+                HStack(alignment:.firstTextBaseline,spacing:12) {
+                    Text(model.context.question).font(.system(size:26,weight:.semibold)).lineLimit(2)
+                    Spacer()
+                    if model.searching { Button("停止搜索") { model.stopSearch() } }
+                }.padding(.horizontal,25).padding(.top,13)
+            }
+            ScrollView {
+                LazyVStack(alignment:.leading,spacing:8) {
+                    let batch = model.searchBatch
+                    if batch.cloudState != .hidden {
+                        resultGroup(.cloud,title:"飞书云文档",symbol:"doc.text",tint:prefs.color,state:batch.cloudState,
+                                    hits:batch.hits.filter(\.isCloud),notices:batch.cloudNotices,issue:batch.cloudIssue)
+                    }
+                    if batch.localState != .hidden {
+                        if batch.cloudState != .hidden { Divider().padding(.vertical,8).accessibilityHidden(true) }
+                        resultGroup(.local,title:"本地文件",symbol:"folder",tint:Color(red:1,green:0.86,blue:0.64),state:batch.localState,
+                                    hits:batch.hits.filter { !$0.isCloud },notices:batch.notices)
+                    }
+                    let web = model.webResults
+                    if web.state != .hidden {
+                        if batch.cloudState != .hidden || batch.localState != .hidden {
+                            Divider().padding(.vertical,8).accessibilityHidden(true)
+                        }
+                        let title = web.provider.map { "网页 · " + $0.title } ?? "网页"
+                        resultGroup(.web,title:title,symbol:"globe",tint:prefs.color,state:web.state,
+                                    hits:web.hits,notices:web.notice.map { [$0] } ?? [])
+                    }
+                }.frame(maxWidth:.infinity,alignment:.leading).padding(.horizontal,25).padding(.vertical,14)
+            }
+            Divider()
+            HStack {
+                Button("修改搜索"){model.showComposer()}.buttonStyle(.plain).help("修改搜索条件")
+                Spacer()
+                if let fileActionFeedback {
+                    Text(fileActionFeedback).font(.callout).foregroundStyle(secondary)
+                }
+                if model.canPrepareTask {
+                    if !model.taskMaterialSelection.isEmpty {
+                        Text("已带入 \(model.taskMaterialSelection.count) 项")
+                            .font(.caption).monospacedDigit().foregroundStyle(secondary)
+                    }
+                    Button("去创建任务") { model.prepare() }
+                        .buttonStyle(MainAction(tone: prefs.color)).help("用搜索结果准备任务")
+                }
+            }.padding(.horizontal,25).padding(.vertical,11)
+        }
+        .popover(isPresented: $editingPage) {
+            WebExcerptEditor(input: input) { editingPage = false }
+        }
+        .onChange(of: searchFocused && !editingPage, initial: true) { _, active in input.resultsSearchFocused = active }
+        .onDisappear { input.resultsSearchFocused = false }
+        .task(id:fileActionFeedback) {
+            guard fileActionFeedback != nil else { return }
+            do {
+                try await Task.sleep(for:.seconds(2))
+                fileActionFeedback = nil
+            } catch {
+                // The results closed or a newer file action replaced this one.
+            }
+        }
+    }
+    private func resultGroup(_ source:Source,title:String,symbol:String,tint:Color,state:SearchSourceState,
+                             hits:[SearchHit],notices:[String],issue:CloudAccessIssue? = nil) -> some View {
+        let collapsed = collapsedSources.contains(source)
+        return Group {
+            Button {
+                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) {
+                    if collapsed { collapsedSources.remove(source) }
+                    else { collapsedSources.insert(source) }
+                }
+            } label: {
+                HStack(spacing:8) {
+                    Label(title,systemImage:symbol).font(.headline).foregroundStyle(tint)
+                    Text("\(hits.count) 条").monospacedDigit().foregroundStyle(secondary)
+                    Spacer()
+                    if state == .searching {
+                        ProgressView().controlSize(.small).accessibilityHidden(true)
+                        Text("搜索中…").foregroundStyle(secondary)
+                    } else if state == .stopped {
+                        Text("已停止").foregroundStyle(secondary)
+                    }
+                    Image(systemName:"chevron.right")
+                        .font(.caption.weight(.semibold)).foregroundStyle(secondary)
+                        .rotationEffect(.degrees(collapsed ? 0 : 90))
+                        .frame(width:16)
+                }
+                .font(.caption).padding(.horizontal,8).frame(minHeight:32)
+                .background(.white.opacity(hoveredSource == source ? 0.07 : 0),in:RoundedRectangle(cornerRadius:7))
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .onHover { hovering in
+                if hovering { hoveredSource = source }
+                else if hoveredSource == source { hoveredSource = nil }
+            }
+            .accessibilityLabel(title)
+            .accessibilityValue("\(hits.count) 条，\(collapsed ? "已折叠" : "已展开")")
+            .accessibilityHint(collapsed ? "展开此来源" : "折叠此来源")
+
+            if !collapsed {
+                if let issue {
+                    HStack(spacing:12) {
+                        Text(issue.message)
+                        Spacer()
+                        Button(model.recoveringCloud ? "正在恢复…" : issue.action) { model.restoreCloudAccess() }
+                            .disabled(model.recoveringCloud)
+                    }.padding(12).background(.black.opacity(0.25),in:RoundedRectangle(cornerRadius:10))
+                }
+                if state == .finished && hits.isEmpty && issue == nil && notices.isEmpty {
+                    Text("暂无匹配结果").font(.callout).foregroundStyle(secondary).padding(.vertical,4)
+                }
+                ForEach(notices,id:\.self) {
+                    Text($0).font(.caption).foregroundStyle(secondary).textSelection(.enabled)
+                }
+                ForEach(hits) { hit in resultCard(hit,tint:tint) }
+                if source == .web {
+                    if let recovery = model.webResults.recovery, model.canRetryWebSearch(recovery) {
+                        WebSearchRecoveryView(recovery: recovery, model: model).id(recovery.id)
+                    } else if model.webResults.needsSettings {
+                        Button("打开搜索引擎设置") { model.showWebSettings() }
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private func resultCard(_ hit:SearchHit,tint:Color) -> some View {
+        if hit.isWeb == true {
+            WebSearchResultCard(hit: hit, tint: tint, preview: { model.view(hit) },
+                                open: { openOriginal(hit) }, copy: { copyWebLink(hit.url) },
+                                taskReference: taskReferenceButton(hit))
+        } else {
+            fileOrDocumentCard(hit, tint: tint)
+        }
+    }
+
+    private func taskReferenceButton(_ hit: SearchHit) -> TaskReferenceButton {
+        TaskReferenceButton(hit: hit, included: model.hasTaskPick(hit),
+                            action: { model.toggleTaskPick(hit) }, enabled: model.canEditTask)
+    }
+
+    private func fileOrDocumentCard(_ hit: SearchHit, tint: Color) -> some View {
+        let isLocalFile = !hit.isCloud && hit.url.isFileURL
+        return VStack(alignment: .leading, spacing: 8) {
+            Button {
+                if isLocalFile && !TaskMaterial.isLocalImage(hit) {
+                    NSWorkspace.shared.activateFileViewerSelecting([hit.url])
+                } else {
+                    model.view(hit)
+                }
+            } label: {
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(alignment: .firstTextBaseline) {
+                        Text(hit.title).font(.headline)
+                        Spacer(minLength: 8)
+                        Image(systemName: "arrow.up.right").font(.caption)
+                            .foregroundStyle(secondary).accessibilityHidden(true)
+                    }
+                    Text(hit.resultLocation).font(.caption).foregroundStyle(secondary)
+                        .lineLimit(1).truncationMode(.middle)
+                    if !hit.snippet.isEmpty {
+                        HStack(alignment: .top, spacing: 8) {
+                            Capsule().fill(tint.opacity(0.65)).frame(width: 1)
+                            Text(hit.snippet).font(.body).lineLimit(3).lineSpacing(2)
+                        }.fixedSize(horizontal: false, vertical: true).padding(.top, 3)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.trailing, isLocalFile ? 33 : 0)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(isLocalFile && !TaskMaterial.isLocalImage(hit) ? "在访达中显示" : "查看命中详情")
+            HStack {
+                if isLocalFile {
+                    Button { model.view(hit) } label: { Label("预览", systemImage: "doc.text") }
+                        .buttonStyle(.bordered).controlSize(.small)
+                }
+                Spacer()
+                taskReferenceButton(hit)
+            }
+        }
+        .padding(12)
+        .background(.black.opacity(0.20), in: RoundedRectangle(cornerRadius: 12))
+        .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(.white.opacity(0.19)).allowsHitTesting(false) }
+        .overlay(alignment: .topTrailing) {
+            if isLocalFile {
+                FileCopyMenu(copyFile: { copyLocalFile(hit.url, asPath: false) },
+                             copyPath: { copyLocalFile(hit.url, asPath: true) })
+                    .padding(.top, 7).padding(.trailing, 9)
+            }
+        }
+    }
+
+    private func copyLocalFile(_ url:URL,asPath:Bool) {
+        let clipboard = NSPasteboard.general
+        clipboard.clearContents()
+        let copied = asPath ? clipboard.setString(url.path,forType:.string) : clipboard.writeObjects([url as NSURL])
+        let message = copied ? (asPath ? "已复制文件路径" : "已复制文件") : "复制失败，请重试"
+        fileActionFeedback = message
+        AccessibilityNotification.Announcement(message).post()
+    }
+
+    private func copyWebLink(_ url: URL) {
+        let clipboard = NSPasteboard.general
+        clipboard.clearContents()
+        let message = clipboard.setString(url.absoluteString, forType: .string) ? "已复制原链接" : "复制失败，请重试"
+        fileActionFeedback = message
+        AccessibilityNotification.Announcement(message).post()
+    }
+
+    private var prepareContent: some View {
+        TaskReviewView(model: model)
+    }
+
+    @ViewBuilder private var sourceContent:some View {
+        if let hit=model.source, hit.isWeb == true {
+            VStack(alignment: .trailing, spacing: 6) {
+                WebResultPreview(hit: hit, copyLink: copyWebLink).id(hit.id)
+                if let fileActionFeedback { Text(fileActionFeedback).font(.caption).foregroundStyle(secondary) }
+            }.padding(.horizontal,25).padding(.vertical,12)
+        } else if let hit=model.source, hit.isCloud {
+            CloudDocumentView(hit:hit).id(hit.id)
+                .padding(.horizontal,12).padding(.top,8).padding(.bottom,12)
+        } else if let hit=model.source {
+            VStack(alignment:.leading,spacing:10){
+                Text(hit.title).font(.title2.bold())
+                Text(hit.location).font(.caption).foregroundStyle(secondary)
+                if TaskMaterial.isLocalImage(hit), hit.localNeedsPermission != true, let image = NSImage(contentsOf: hit.url) {
+                    Image(nsImage: image).resizable().scaledToFit()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity).accessibilityLabel(hit.title)
+                } else if hit.url.isFileURL && hit.url.pathExtension.lowercased() == "pdf" && hit.localNeedsPermission != true {PDFLocation(url:hit.url,label:hit.location)}
+                else {ScrollView {Text(hit.snippet.isEmpty ? "打开原件查看完整内容。":hit.snippet).textSelection(.enabled).frame(maxWidth:.infinity,alignment:.leading).padding(13)}
+                    .background(.black.opacity(0.20),in:RoundedRectangle(cornerRadius:12))}
+                Spacer(minLength:0);Text(hit.url.isFileURL ? hit.url.path : hit.url.absoluteString).font(.caption).foregroundStyle(secondary).textSelection(.enabled)
+                HStack {
+                    Button("打开原件"){openOriginal(hit)}.help("打开来源原件")
+                    if hit.localNeedsPermission == true {
+                        Button("授权读取目录…") { model.grantAccess(to:hit) }.help("授权补查该目录")
+                    }
+                    if hit.url.isFileURL {Button("在 Finder 中定位"){NSWorkspace.shared.activateFileViewerSelecting([hit.url])}.help("在 Finder 中定位文件")}
+                }
+            }.padding(25)
+        }
+    }
+    private func openOriginal(_ hit:SearchHit){
+        if hit.isCloud { model.view(hit); return }
+        if !NSWorkspace.shared.open(hit.url) {let alert=NSAlert();alert.messageText="无法打开原件";alert.informativeText=hit.url.isFileURL ? hit.url.path : hit.url.absoluteString;alert.runModal()}
+    }
+}

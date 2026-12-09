@@ -1,0 +1,537 @@
+import AppKit
+import SwiftUI
+import ServiceManagement
+
+struct SearchHit: Identifiable, Codable, Hashable, Sendable {
+    var id: String
+    var title: String
+    var snippet: String
+    var location: String
+    var url: URL
+    var isCloud: Bool
+    var localNeedsPermission: Bool? = nil
+    var isWeb: Bool? = nil
+    var resultLocation: String {
+        guard url.isFileURL else { return location }
+        let directory = (url.deletingLastPathComponent().path as NSString).abbreviatingWithTildeInPath
+        return directory + "  ·  " + location
+    }
+}
+enum SearchSourceState: Sendable { case hidden, searching, finished, stopped }
+
+struct SearchBatch: Sendable {
+    var hits: [SearchHit]
+    var notices: [String]
+    var cloudIssue: CloudAccessIssue? = nil
+    var cloudNotices: [String] = []
+    var cloudState: SearchSourceState = .hidden
+    var localState: SearchSourceState = .hidden
+    var revision = 0
+}
+
+enum InstalledTool {
+    static var path: String { directories.joined(separator:":") }
+    static var installPrefix: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support", isDirectory: true)
+            .appendingPathComponent(Bundle.main.bundleIdentifier ?? "cn.waneyzai.LingSearchDesk", isDirectory: true)
+            .appendingPathComponent("CLI", isDirectory: true)
+    }
+    private static var directories:[String] {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let node = home.appendingPathComponent(".nvm/versions/node",isDirectory:true)
+        let versions = (try? FileManager.default.contentsOfDirectory(at:node,includingPropertiesForKeys:nil)) ?? []
+        let standard = [".local/bin",".opencode/bin",".volta/bin",".npm-global/bin",".bun/bin",".asdf/shims",".local/share/mise/shims"]
+        return standard.map { home.appendingPathComponent($0).path }
+            + ["/opt/homebrew/bin","/usr/local/bin","/opt/local/bin","/usr/bin","/bin"]
+            + versions.sorted { $0.lastPathComponent.compare($1.lastPathComponent,options:.numeric) == .orderedDescending }.map { $0.appendingPathComponent("bin").path }
+            + (ProcessInfo.processInfo.environment["PATH"] ?? "").components(separatedBy:":").filter { $0.hasPrefix("/") }
+            + [installPrefix.appendingPathComponent("bin").path]
+            + [Bundle.main.executableURL?.deletingLastPathComponent().path].compactMap { $0 }
+    }
+    static func runtimePath(_ path:String) -> String {
+        let resolved = URL(fileURLWithPath:path).resolvingSymlinksInPath()
+        guard resolved.path.hasSuffix("/@larksuite/cli/scripts/run.js") else { return path }
+        let native = resolved.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("bin/lark-cli").path
+        return FileManager.default.isExecutableFile(atPath:native) ? native : path
+    }
+    static func path(for executable: String) -> String {
+        let bin = URL(fileURLWithPath: executable).deletingLastPathComponent().standardizedFileURL
+        let managed = installPrefix.appendingPathComponent("bin", isDirectory: true).standardizedFileURL
+        let runtime = Bundle.main.executableURL?.deletingLastPathComponent().path
+        let bundledRuntime = bin.path == managed.path ? [runtime].compactMap { $0 } : []
+        return ([bin.path] + bundledRuntime + directories).joined(separator: ":")
+    }
+
+    private static func executableNames(_ name: String) -> [String] {
+        name == "codebuddy" ? ["codebuddy", "cbc"] : [name]
+    }
+
+    static func managedCandidates(_ name: String) -> [String] {
+        let bin = installPrefix.appendingPathComponent("bin", isDirectory: true)
+        return executableNames(name).map { bin.appendingPathComponent($0).path }
+            .filter(FileManager.default.isExecutableFile(atPath:))
+    }
+
+    static func candidates(_ name: String, override: String = "") -> [String] {
+        let fm = FileManager.default
+        let configured = override.isEmpty ? [] : [(override as NSString).expandingTildeInPath]
+        let names = executableNames(name)
+        var choices = configured + managedCandidates(name) + directories.flatMap { dir in names.map { dir+"/"+$0 } }
+        if name == "codex" { choices.append("/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex") }
+        var seen = Set<String>()
+        return choices.filter { seen.insert($0).inserted && fm.isExecutableFile(atPath: $0) }
+    }
+
+    static func resolve(_ name: String, override: String = "") -> String {
+        candidates(name, override: override).first ?? ""
+    }
+}
+
+@MainActor final class Preferences: ObservableObject {
+    private let d: UserDefaults
+    @Published var hotkey: String { didSet { d.set(hotkey,forKey:"hotkey") } }
+    @Published var edge: String { didSet { d.set(edge,forKey:"edge") } }
+    @Published var theme: String { didSet { d.set(theme,forKey:"theme") } }
+    @Published var opacity: Double { didSet { d.set(opacity,forKey:"opacity") } }
+    @Published var cloud: Bool { didSet { d.set(cloud,forKey:"cloud") } }
+    @Published var folders: [String] { didSet { d.set(folders,forKey:"folders") } }
+    @Published var folderBookmarks: [String:Data] { didSet { d.set(folderBookmarks,forKey:"folderBookmarks") } }
+    @Published var agent: String { didSet { d.set(agent,forKey:"agent") } }
+    @Published var workspace: String { didSet { d.set(workspace,forKey:"workspace") } }
+    @Published var models: [String:String] { didSet { d.set(models,forKey:"agentModels") } }
+    @Published var toolPaths: [String:String] { didSet { d.set(toolPaths,forKey:"toolPaths") } }
+    var initializationCompleted: Bool { didSet { d.set(initializationCompleted,forKey:"initializationCompleted") } }
+    @Published var confirmedAgentPaths: [String:String] { didSet { d.set(confirmedAgentPaths,forKey:"confirmedAgentPaths") } }
+    @Published var larkProfile: String { didSet { d.set(larkProfile,forKey:"larkProfile") } }
+    @Published var webProviders: Set<WebSearchProvider> {
+        didSet { d.set(webProviders.map(\.rawValue).sorted(), forKey: "webSearchProviders") }
+    }
+    @Published var webProvider: WebSearchProvider? {
+        didSet { d.set(webProvider?.rawValue, forKey: "webSearchProvider") }
+    }
+    var webSearchEnabled: Bool { didSet { d.set(webSearchEnabled, forKey: "webSearchEnabled") } }
+    @Published var lastAction = ""
+    init(defaults: UserDefaults = .standard) {
+        d = defaults
+        initializationCompleted = defaults.bool(forKey:"initializationCompleted") || defaults.bool(forKey:"setupFinished")
+        confirmedAgentPaths = defaults.dictionary(forKey:"confirmedAgentPaths") as? [String:String] ?? [:]
+        larkProfile = defaults.string(forKey:"larkProfile") ?? ""
+        hotkey = defaults.string(forKey:"hotkey") ?? "⌃⌥空格"
+        edge = defaults.string(forKey:"edge") ?? "自由贴边"
+        theme = defaults.string(forKey:"theme") ?? "冰川蓝"
+        opacity = defaults.object(forKey:"opacity") as? Double ?? 0.68
+        cloud = defaults.object(forKey:"cloud") as? Bool ?? true
+        folders = defaults.stringArray(forKey:"folders") ?? []
+        folderBookmarks = defaults.dictionary(forKey:"folderBookmarks") as? [String:Data] ?? [:]
+        agent = defaults.string(forKey:"agent") ?? "codex"
+        workspace = defaults.string(forKey:"workspace") ?? ""
+        models = defaults.dictionary(forKey:"agentModels") as? [String:String] ?? [:]
+        toolPaths = defaults.dictionary(forKey:"toolPaths") as? [String:String] ?? [:]
+        webProviders = Set((defaults.stringArray(forKey: "webSearchProviders") ?? []).compactMap(WebSearchProvider.init(rawValue:)))
+        webProvider = defaults.string(forKey: "webSearchProvider").flatMap(WebSearchProvider.init(rawValue:))
+        webSearchEnabled = defaults.bool(forKey: "webSearchEnabled")
+    }
+    var color: Color {
+        switch theme {
+        case "翡翠青": return Color(red:0.57, green:0.91, blue:0.78)
+        case "鸢尾紫": return Color(red:0.79, green:0.74, blue:1)
+        default: return Color(red:0.62, green:0.84, blue:1)
+        }
+    }
+    func executable(_ name: String) -> String { InstalledTool.resolve(name, override: toolPaths[name] ?? "") }
+    var workURL: URL {
+        if !workspace.isEmpty { return URL(fileURLWithPath:workspace,isDirectory:true) }
+        let files = FileManager.default
+        let documents = files.homeDirectoryForCurrentUser.appendingPathComponent("Documents",isDirectory:true)
+        let legacy = documents.appendingPathComponent("飞书搜索任务",isDirectory:true)
+        var isDirectory: ObjCBool = false
+        if files.fileExists(atPath:legacy.path,isDirectory:&isDirectory), isDirectory.boolValue { return legacy }
+        return documents.appendingPathComponent("WeiSearch 任务",isDirectory:true)
+    }
+    @discardableResult func pickFolders(startingAt:URL? = nil) -> Bool {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true; panel.canChooseFiles = false; panel.allowsMultipleSelection = true
+        panel.directoryURL = startingAt
+        panel.prompt = "允许访问"
+        panel.message = "请选择要允许 WeiSearch 读取的目录。取消后仍能搜索其他本机文件。"
+        guard panel.runModal() == .OK else { return false }
+        let failed = saveFolderAccess(panel.urls)
+        if !failed.isEmpty {
+            let alert = NSAlert()
+            alert.messageText = "部分目录授权未保存"
+            alert.informativeText = "请检查这些目录的访问权限后重新选择。\n" + failed.map(\.lastPathComponent).joined(separator:"、")
+            alert.runModal()
+        }
+        return failed.count < panel.urls.count
+    }
+
+    func saveFolderAccess(_ urls: [URL]) -> [URL] {
+        var failed: [URL] = []
+        for url in urls {
+            let path = url.standardizedFileURL.path
+            guard let bookmark = try? url.bookmarkData(options:[.withSecurityScope,.securityScopeAllowOnlyReadAccess],
+                                                       includingResourceValuesForKeys:nil,relativeTo:nil) else {
+                failed.append(url)
+                continue
+            }
+            folderBookmarks[path] = bookmark
+            if !folders.contains(path) { folders.append(path) }
+        }
+        return failed
+    }
+
+    func resetFolderAccess() {
+        folders.removeAll()
+        folderBookmarks.removeAll()
+    }
+
+    func pickWorkspace() {
+        let panel = NSOpenPanel(); panel.canChooseDirectories = true; panel.canChooseFiles = false; panel.canCreateDirectories = true
+        panel.prompt = "使用此目录"
+        if panel.runModal() == .OK, let url = panel.url { workspace = url.path }
+    }
+}
+
+struct QueryContext {
+    var question: String
+    var images: [URL]
+    var page: String
+}
+
+@MainActor final class DeskModel: ObservableObject {
+    enum Stage { case results, prepare, source }
+    @Published var stage = Stage.results
+    @Published private(set) var searchBatch = SearchBatch(hits:[],notices:[])
+    @Published private(set) var webResults = WebSearchBatch()
+    @Published var webSearchEnabled: Bool { didSet { prefs.webSearchEnabled = webSearchEnabled } }
+    var webProviderMenuOpen = false
+    var hits: [SearchHit] { searchBatch.hits + webResults.hits }
+    var searching: Bool {
+        searchBatch.cloudState == .searching || searchBatch.localState == .searching || webResults.state == .searching
+    }
+    var selectedWebProvider: WebSearchProvider? {
+        if let provider = prefs.webProvider, prefs.webProviders.contains(provider) { return provider }
+        return prefs.webProviders.count == 1 ? prefs.webProviders.first : nil
+    }
+    @Published var recoveringCloud = false
+    @Published var taskText = ""
+    @Published private(set) var taskMaterialSelection: Set<TaskMaterial.ID> = []
+    private var taskPicks: [SearchHit] = []
+    @Published var isSending = false
+    @Published var sendStatus = ""
+    @Published var receipt: String?
+    @Published var source: SearchHit?
+    @Published var context = QueryContext(question:"",images:[],page:"")
+    @Published var shortcutError = ""
+    let prefs: Preferences
+    let input: WidgetInput
+    let handoff = AgentHandoff()
+    var showResults: () -> Void = {}
+    var showComposer: () -> Void = {}
+    var showWebSettings: () -> Void = {}
+    @Published var settingsSidebarVisible = true
+    @Published var settingsSection: PrefSection = CommandLine.arguments.contains("--setup-search") ? .search : .general
+    var repairLark: () async -> Bool = { false }
+    var dismissForAgent: () -> Void = {}
+    private var searchTask: Task<Void,Never>?
+    private var webSearchTask: Task<Void,Never>?
+    private var webGeneration = UUID()
+    private var generation = UUID()
+    private var submitKey = UUID()
+    private var submittedTask: (prompt: String, images: [URL])?
+    private var frozenAgent: String?
+    var targetAgent: String { frozenAgent ?? prefs.agent }
+    var lockedSubmission: Bool { frozenAgent != nil && handoff.hasRecord(key:submitKey) }
+    init(prefs: Preferences, input: WidgetInput) {
+        self.prefs = prefs
+        self.input = input
+        webSearchEnabled = prefs.webSearchEnabled
+    }
+
+    func search(submitWeb: Bool = true) {
+        guard !isSending else { return }
+        let typed = input.query.trimmingCharacters(in:.whitespacesAndNewlines)
+        let web = input.pageContext.trimmingCharacters(in:.whitespacesAndNewlines)
+        let attachments = input.retrievalContext
+        let lookup = typed.isEmpty ? attachments.joined(separator: " ") : String(typed.prefix(140))
+        let question = typed.isEmpty ? String(lookup.prefix(240)) : typed
+        if typed.isEmpty && input.isRecognizingImages {
+            input.notice = "正在识别图片文字，请稍候"
+            return
+        }
+        guard !question.isEmpty || !input.images.isEmpty || !web.isEmpty else {
+            input.notice = "请输入关键词，或粘贴图片和网页摘录"
+            return
+        }
+        searchTask?.cancel()
+        let id = UUID(); generation = id
+        context = QueryContext(question:question,images:input.images,page:web)
+        let shouldSearch = !lookup.isEmpty
+        searchBatch = SearchBatch(hits:[],notices:[],cloudState:prefs.cloud && shouldSearch ? .searching : .hidden,
+                                  localState:shouldSearch ? .searching : .hidden)
+        searchTask = nil
+        stage = .results; source = nil
+        if !canEditTask { taskPicks.removeAll() }
+        taskMaterialSelection = Set(taskPicks.map(TaskMaterial.id(for:)))
+        taskText = ""; receipt = nil; sendStatus = ""; submitKey = UUID(); submittedTask = nil; frozenAgent = nil
+        let roots = prefs.folders.map { URL(fileURLWithPath:$0,isDirectory:true) }
+        let bookmarks = prefs.folderBookmarks
+        let cloud = prefs.cloud, exe = prefs.executable("lark-cli"), profile = prefs.larkProfile
+        showResults()
+        if submitWeb { searchWeb(typed) }
+        guard shouldSearch else { return }
+        searchTask = Task {
+            let batch = await WidgetSearch.run(query:lookup,context:typed.isEmpty ? [] : attachments,
+                                               roots:roots,cloud:cloud,larkPath:exe,larkProfile:profile,folderBookmarks:bookmarks,
+                                               refreshBookmark: { path, bookmark in
+                await MainActor.run {
+                    guard self.generation == id, self.prefs.folders.contains(path),
+                          self.prefs.folderBookmarks[path] == bookmarks[path] else { return }
+                    self.prefs.folderBookmarks[path] = bookmark
+                }
+            }) { partial in
+                await MainActor.run {
+                    guard self.generation == id, partial.revision > self.searchBatch.revision else { return }
+                    self.searchBatch = partial
+                }
+            }
+            guard !Task.isCancelled, generation == id, batch.revision >= searchBatch.revision else { return }
+            searchBatch = batch
+            searchTask = nil
+        }
+    }
+    func canRetryWebSearch(_ recovery: WebSearchRecovery) -> Bool {
+        stage == .results && webSearchEnabled && prefs.webProviders.contains(recovery.provider)
+            && webResults.recovery?.id == recovery.id
+    }
+
+    func retryWebSearch(_ recovery: WebSearchRecovery, with key: String, save: Bool) -> Bool {
+        guard canRetryWebSearch(recovery), !key.isEmpty else { return false }
+        if save {
+            guard case .success = WebSearchCredentials.save(key, for: recovery.provider) else { return false }
+        } else {
+            WebSearchCredentials.useForSession(key, for: recovery.provider)
+        }
+        searchWeb(recovery.query, provider: recovery.provider)
+        return true
+    }
+
+    func unlockWebSearch(_ recovery: WebSearchRecovery) async -> Bool {
+        guard canRetryWebSearch(recovery), let authorization = recovery.authorization else { return false }
+        let ready: Bool
+        switch authorization {
+        case .deviceMigration:
+            ready = await WebSearchCredentials.migrateDeviceKey(for: recovery.provider)
+        case .legacyKeychain:
+            ready = WebSearchCredentials.authorizeLegacyKey(for: recovery.provider)
+        }
+        guard ready, canRetryWebSearch(recovery) else { return false }
+        searchWeb(recovery.query, provider: recovery.provider)
+        showResults()
+        return true
+    }
+
+    private func searchWeb(_ typed: String, provider requestedProvider: WebSearchProvider? = nil) {
+        webSearchTask?.cancel()
+        webSearchTask = nil
+        let id = UUID()
+        webGeneration = id
+        webResults = WebSearchBatch()
+        guard webSearchEnabled else { return }
+        guard let provider = requestedProvider ?? selectedWebProvider else {
+            webResults = WebSearchBatch(state: .finished, notice: "请先在系统设置启用搜索引擎，再右键地球选择。", needsSettings: true)
+            return
+        }
+        guard !typed.isEmpty, typed.count <= 400 else {
+            let notice = typed.isEmpty ? "在搜索框输入文字后按回车，即可搜索网页。" : "网页搜索词请控制在 400 字以内。"
+            webResults = WebSearchBatch(state: .finished, provider: provider, notice: notice)
+            return
+        }
+        webResults = WebSearchBatch(state: .searching, provider: provider)
+        let recovery = WebSearchRecovery(id: id, provider: provider, query: typed)
+        webSearchTask = Task {
+            guard !Task.isCancelled, webGeneration == id else { return }
+            let key: String
+            switch WebSearchCredentials.keyForSearch(for: provider) {
+            case .success(let saved):
+                key = saved
+            case .failure(let error):
+                var next = recovery
+                let notice: String
+                switch error {
+                case .missing:
+                    notice = "输入 \(provider.title) API Key 后继续本次搜索。"
+                case .approvalRequired:
+                    next.authorization = .legacyKeychain
+                    notice = "已保存的 API Key 需要 macOS 授权。可授权后继续搜索，或重新输入。"
+                case .deviceMigrationRequired:
+                    next.authorization = .deviceMigration
+                    notice = "旧版 API Key 需确认一次。完成后，重启 WeiSearch 也可直接使用。"
+                case .deviceUnavailable:
+                    notice = "无法读取本机加密的 API Key。可重新输入并继续。"
+                case .unavailable:
+                    notice = "暂时无法读取钥匙串。可重新输入 API Key 并继续。"
+                }
+                webResults = WebSearchBatch(state: .finished, provider: provider, notice: notice, recovery: next)
+                webSearchTask = nil
+                return
+            }
+            let result: WebSearchBatch
+            do {
+                let page = try await WebSearchService.search(typed, with: provider, key: key)
+                let notice: String?
+                if page.hits.isEmpty {
+                    notice = "\(provider.title) 没有返回网页，可试试用更短的关键词。"
+                } else if page.usesProviderOrder {
+                    notice = "未找到高匹配度网页，以下按搜索引擎原顺序显示。"
+                } else {
+                    notice = nil
+                }
+                result = WebSearchBatch(state: .finished, provider: provider, hits: page.hits, notice: notice)
+            } catch {
+                guard !Task.isCancelled else { return }
+                let failure = error as? WebSearchFailure ?? .service
+                result = WebSearchBatch(state: .finished, provider: provider, notice: failure.message(for: provider),
+                                        recovery: failure == .auth ? recovery : nil)
+            }
+            guard !Task.isCancelled, webGeneration == id else { return }
+            webResults = result
+            webSearchTask = nil
+        }
+    }
+    func restoreCloudAccess() {
+        guard !recoveringCloud else { return }
+        recoveringCloud = true
+        let searchID = generation
+        Task {
+            defer { recoveringCloud = false }
+            if await repairLark(), generation == searchID, stage == .results { search(submitWeb: false) }
+        }
+    }
+    func grantAccess(to hit:SearchHit) {
+        if prefs.pickFolders(startingAt:hit.url.deletingLastPathComponent()) { search(submitWeb: false) }
+    }
+    func resetFolderAccess() {
+        prefs.resetFolderAccess()
+        if searchTask != nil { stopFileAndCloudSearch() }
+    }
+    var canPrepareTask: Bool { !hits.isEmpty || !taskPicks.isEmpty || !context.images.isEmpty || !context.page.isEmpty }
+    var taskMaterials: [TaskMaterial] {
+        TaskMaterial.collect(hits + taskPicks, images: context.images, page: context.page, imageTitle: input.imageTitle)
+    }
+
+    func hasTaskPick(_ hit: SearchHit) -> Bool {
+        taskMaterialSelection.contains(TaskMaterial.id(for: hit))
+    }
+
+    func toggleTaskPick(_ hit: SearchHit) {
+        updateTaskSelection([TaskMaterial.id(for: hit)], included: !hasTaskPick(hit), available: [hit])
+    }
+    var canEditTask: Bool { !isSending && !lockedSubmission && receipt == nil }
+    func selectTaskMaterials(_ ids: [TaskMaterial.ID], included: Bool) {
+        guard stage == .prepare else { return }
+        updateTaskSelection(ids, included: included, available: hits + taskPicks)
+    }
+
+    private func updateTaskSelection(_ ids: [TaskMaterial.ID], included: Bool, available: [SearchHit]) {
+        guard canEditTask else { return }
+        if included {
+            let added = Set(ids).subtracting(taskMaterialSelection)
+            var saved = Set<TaskMaterial.ID>()
+            taskPicks.append(contentsOf: available.filter {
+                let id = TaskMaterial.id(for: $0)
+                return added.contains(id) && saved.insert(id).inserted
+            })
+            taskMaterialSelection.formUnion(ids)
+        } else {
+            let removed = Set(ids)
+            taskPicks.removeAll { removed.contains(TaskMaterial.id(for: $0)) }
+            taskMaterialSelection.subtract(removed)
+        }
+    }
+    private var sourceOrigin: Stage = .results
+    var backTitle: String { stage == .source && sourceOrigin == .prepare ? "创建任务" : "搜索结果" }
+    func back() { stage = stage == .source ? sourceOrigin : .results }
+    func view(_ hit: SearchHit) { sourceOrigin = stage; source = hit; stage = .source }
+    func stopSearch() {
+        webGeneration = UUID()
+        webSearchTask?.cancel()
+        webSearchTask = nil
+        if webResults.state == .searching { webResults.state = .stopped }
+        stopFileAndCloudSearch()
+    }
+    private func stopFileAndCloudSearch() {
+        generation = UUID()
+        searchTask?.cancel()
+        searchTask = nil
+        var stopped = searchBatch
+        if stopped.cloudState == .searching { stopped.cloudState = .stopped }
+        if stopped.localState == .searching { stopped.localState = .stopped }
+        searchBatch = stopped
+    }
+    func prepare() {
+        guard canPrepareTask else { return }
+        if searching { stopSearch() }
+        stage = .prepare
+    }
+    func submit() {
+        guard stage == .prepare, canEditTask else { return }
+        let req = taskText.trimmingCharacters(in:.whitespacesAndNewlines)
+        guard !req.isEmpty else { return }
+        let agent = frozenAgent ?? prefs.agent
+        let exe = prefs.executable(agent)
+        guard FileManager.default.isExecutableFile(atPath:exe) else { sendStatus = "找不到 \(agent)，请在系统设置中选择 CLI。"; return }
+        let workspace = prefs.workURL
+        do {
+            if prefs.workspace.isEmpty { try FileManager.default.createDirectory(at:workspace,withIntermediateDirectories:true) }
+            var isDir: ObjCBool = false
+            guard FileManager.default.fileExists(atPath:workspace.path,isDirectory:&isDir), isDir.boolValue else {
+                sendStatus = "工作目录不存在，请在系统设置中重新选择。"; return
+            }
+        } catch { sendStatus = error.localizedDescription; return }
+        let selected = taskMaterials.filter { taskMaterialSelection.contains($0.id) }
+        var seenImages = Set<URL>()
+        let images = selected.compactMap(\.image).filter { seenImages.insert($0.standardizedFileURL).inserted }
+        let submission = submittedTask ?? (
+            TaskMaterial.prompt(requirement: req, materials: selected),
+            images
+        )
+        frozenAgent = agent
+        submittedTask = submission
+        isSending = true; sendStatus = "正在提交给 \(agent)…"
+        let key = submitKey
+        Task {
+            defer { isSending = false }
+            do {
+                let id = try await handoff.submit(key:key,agent:agent,executable:exe,workspace:workspace,prompt:submission.prompt,images:submission.images,model:prefs.models[agent] ?? "")
+                receipt = id
+                await openSubmittedSession(key)
+            } catch {
+                sendStatus = error.localizedDescription
+                if handoff.hasRecord(key:key) { receipt = handoff.sessionID(key:key) }
+                else { frozenAgent = nil; submittedTask = nil }
+            }
+        }
+    }
+    func reopen() {
+        guard !isSending, receipt != nil else { return }
+        let key = submitKey
+        isSending = true
+        Task {
+            defer { isSending = false }
+            await openSubmittedSession(key)
+        }
+    }
+
+    private func openSubmittedSession(_ key: UUID) async {
+        sendStatus = "会话已创建，正在打开…"
+        do {
+            try await handoff.reopen(key: key)
+            sendStatus = "会话已打开"
+            dismissForAgent()
+        } catch {
+            sendStatus = "会话已创建，打开失败。可再次点「打开原会话」。"
+        }
+    }
+}
