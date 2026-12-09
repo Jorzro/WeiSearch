@@ -10,7 +10,7 @@ WeiSearch 是一款原生 macOS 搜索工具，把找资料和创建 Agent 任�
 
 ## 产品演示
 
-https://github.com/user-attachments/assets/2e5af73f-2be3-4376-80db-13886d458935
+https://github.com/user-attachments/assets/45cf247c-37ef-4bd1-9607-d96c8dd414e3
 
 [下载 MP4](./media/WeiSearch.mp4)
 
