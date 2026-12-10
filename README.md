@@ -64,8 +64,6 @@ open dist/WeiSearch.app
 
 ## 开源许可证与署名
 
-WeiSearch 的自有代码采用源码可用许可 [PolyForm Noncommercial License 1.0.0](./LICENSE)。你可以按条款为非商业目的使用、修改和再分发。再分发时，请附上许可证全文或其链接，并保留以下署名。第三方依赖沿用各自的许可证。
+WeiSearch 源码采用 MIT 许可证，允许使用、修改、分发和商用。分发软件副本或其实质性部分时，须保留版权声明和许可声明。第三方依赖沿用各自的许可证。[查看许可证全文](./LICENSE)
 
-Required Notice: Copyright (c) 2026 Jorzro (https://github.com/Jorzro/WeiSearch)
-
-**商业使用须事先取得权利人另行授予的书面许可。** 如需用于营利业务、集成到商业产品或提供商业服务，请通过 [GitHub Issues](https://github.com/Jorzro/WeiSearch/issues/new) 联系项目维护者。
+© 2026 Jorzro
