@@ -147,7 +147,7 @@ private final class Orb: NSView {
         window.hasShadow = true
     }
     func applicationDidFinishLaunching(_ notification:Notification) {
-        NSApp.setActivationPolicy(.accessory)
+        NSApp.setActivationPolicy(.regular)
         DistributedNotificationCenter.default().addObserver(self,selector:#selector(openSearchSurface),name:Self.reopenSearch,object:String(ProcessInfo.processInfo.processIdentifier))
         let saved=UserDefaults.standard.double(forKey:"orb.size")
         let size=saved>0 ? max(42,min(110,saved)):54
@@ -225,9 +225,15 @@ private final class Orb: NSView {
                   GetEventParameter(event,EventParamName(kEventParamDirectObject),EventParamType(typeEventHotKeyID),nil,MemoryLayout<EventHotKeyID>.size,nil,&received) == noErr,
                   received.signature == 0x57494E47, received.id == 1 else { return OSStatus(eventNotHandledErr) }
             let app=Unmanaged<Desktop>.fromOpaque(ptr).takeUnretainedValue()
-            DispatchQueue.main.async {app.openSearchSurface()}; return noErr
+            DispatchQueue.main.async {app.search()}; return noErr
         },1,[EventTypeSpec(eventClass:OSType(kEventClassKeyboard),eventKind:UInt32(kEventHotKeyPressed))],Unmanaged.passUnretained(self).toOpaque(),nil)
-        prefs.$hotkey.sink {self.bind($0)}.store(in:&bag)
+        model.configureShortcut = { [weak self] setting in self?.changeShortcut(to: setting) }
+        model.setShortcutRecording = { [weak self] active in
+            guard let self else { return }
+            if active { self.unregisterShortcut() }
+            else { self.changeShortcut(to: self.prefs.hotkey) }
+        }
+        changeShortcut(to: prefs.hotkey)
         prefs.$edge.sink {self.snap($0)}.store(in:&bag)
         prefs.$theme.sink { theme in
             orb.tint = theme=="翡翠青" ? .systemMint : (theme=="鸢尾紫" ? .systemPurple:nil)
@@ -284,6 +290,7 @@ private final class Orb: NSView {
         pendingSearch = false
     }
     func applicationShouldHandleReopen(_ sender:NSApplication,hasVisibleWindows flag:Bool)->Bool {
+        guard ready else { pendingSearch = true; return false }
         if surface == .orb, settings.isVisible {
             settings.makeKeyAndOrderFront(nil)
         } else if surface == .detail, results.isVisible {
@@ -293,12 +300,29 @@ private final class Orb: NSView {
         }
         return false
     }
-    private func bind(_ name:String) {
+    private func unregisterShortcut() {
         if let shortcut { UnregisterEventHotKey(shortcut);self.shortcut=nil }
-        model.shortcutError=""
-        guard name != "关闭" else {return}
-        let status=RegisterEventHotKey(UInt32(name.hasSuffix("F") ? kVK_ANSI_F:kVK_Space),UInt32(name.hasPrefix("⌘") ? cmdKey|shiftKey:controlKey|optionKey),EventHotKeyID(signature:0x57494E47,id:1),GetApplicationEventTarget(),0,&shortcut)
-        if status != noErr {model.shortcutError="快捷键注册失败（\(status)），请更换组合键。"}
+    }
+    private func registerShortcut(_ setting: SearchShortcut) -> OSStatus {
+        guard let code = setting.keyCode else { return noErr }
+        return RegisterEventHotKey(code, setting.modifiers, EventHotKeyID(signature: 0x57494E47,id: 1),
+                                   GetApplicationEventTarget(), UInt32(kEventHotKeyExclusive), &shortcut)
+    }
+    private func changeShortcut(to setting: SearchShortcut) {
+        let previous = prefs.hotkey
+        if let conflict = setting.systemConflict {
+            model.shortcutError = "\(setting.title) 与 macOS 的\(conflict)冲突，请换一个组合键。"
+            return
+        }
+        unregisterShortcut()
+        let status = registerShortcut(setting)
+        if status == noErr {
+            if previous != setting { prefs.hotkey = setting }
+            model.shortcutError = ""
+        } else {
+            if previous != setting, previous.systemConflict == nil { _ = registerShortcut(previous) }
+            model.shortcutError = "\(setting.title) 无法注册，可能已被其他应用占用。请选择其他组合键。"
+        }
     }
     private func menu()->NSMenu {
         let m=NSMenu(title:"WeiSearch")
@@ -320,6 +344,7 @@ private final class Orb: NSView {
     func applicationWillTerminate(_ notification:Notification) {
         stopWatchingSearchWindows()
         NSWorkspace.shared.notificationCenter.removeObserver(self)
+        model.handoff.terminateRunningProcess()
         preflight.cancel()
         if let localKeys { NSEvent.removeMonitor(localKeys) }
         input.reset()

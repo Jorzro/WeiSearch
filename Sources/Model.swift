@@ -90,7 +90,7 @@ enum InstalledTool {
 
 @MainActor final class Preferences: ObservableObject {
     private let d: UserDefaults
-    @Published var hotkey: String { didSet { d.set(hotkey,forKey:"hotkey") } }
+    @Published var hotkey: SearchShortcut { didSet { d.set(try? JSONEncoder().encode(hotkey),forKey:"hotkey") } }
     @Published var edge: String { didSet { d.set(edge,forKey:"edge") } }
     @Published var theme: String { didSet { d.set(theme,forKey:"theme") } }
     @Published var opacity: Double { didSet { d.set(opacity,forKey:"opacity") } }
@@ -117,7 +117,9 @@ enum InstalledTool {
         initializationCompleted = defaults.bool(forKey:"initializationCompleted") || defaults.bool(forKey:"setupFinished")
         confirmedAgentPaths = defaults.dictionary(forKey:"confirmedAgentPaths") as? [String:String] ?? [:]
         larkProfile = defaults.string(forKey:"larkProfile") ?? ""
-        hotkey = defaults.string(forKey:"hotkey") ?? "⌃⌥空格"
+        let storedShortcut = defaults.data(forKey: "hotkey").flatMap { try? JSONDecoder().decode(SearchShortcut.self, from: $0) }
+            ?? SearchShortcut(legacy: defaults.string(forKey: "hotkey"))
+        hotkey = storedShortcut.reservedAction == nil ? storedShortcut : .standard
         edge = defaults.string(forKey:"edge") ?? "自由贴边"
         theme = defaults.string(forKey:"theme") ?? "冰川蓝"
         opacity = defaults.object(forKey:"opacity") as? Double ?? 0.68
@@ -131,6 +133,7 @@ enum InstalledTool {
         webProviders = Set((defaults.stringArray(forKey: "webSearchProviders") ?? []).compactMap(WebSearchProvider.init(rawValue:)))
         webProvider = defaults.string(forKey: "webSearchProvider").flatMap(WebSearchProvider.init(rawValue:))
         webSearchEnabled = defaults.bool(forKey: "webSearchEnabled")
+        if hotkey != storedShortcut { defaults.set(try? JSONEncoder().encode(hotkey), forKey: "hotkey") }
     }
     var color: Color {
         switch theme {
@@ -197,6 +200,7 @@ struct QueryContext {
     var question: String
     var images: [URL]
     var page: String
+    var searchTopic = ""
 }
 
 @MainActor final class DeskModel: ObservableObject {
@@ -219,11 +223,14 @@ struct QueryContext {
     @Published private(set) var taskMaterialSelection: Set<TaskMaterial.ID> = []
     private var taskPicks: [SearchHit] = []
     @Published var isSending = false
+    @Published private(set) var stoppingAgentTask = false
     @Published var sendStatus = ""
     @Published var receipt: String?
     @Published var source: SearchHit?
     @Published var context = QueryContext(question:"",images:[],page:"")
     @Published var shortcutError = ""
+    var configureShortcut: (SearchShortcut) -> Void = { _ in }
+    var setShortcutRecording: (Bool) -> Void = { _ in }
     let prefs: Preferences
     let input: WidgetInput
     let handoff = AgentHandoff()
@@ -239,6 +246,7 @@ struct QueryContext {
     private var webGeneration = UUID()
     private var generation = UUID()
     private var submitKey = UUID()
+    private var agentSubmission: Task<Void, Never>?
     private var submittedTask: (prompt: String, images: [URL])?
     private var frozenAgent: String?
     var targetAgent: String { frozenAgent ?? prefs.agent }
@@ -266,7 +274,7 @@ struct QueryContext {
         }
         searchTask?.cancel()
         let id = UUID(); generation = id
-        context = QueryContext(question:question,images:input.images,page:web)
+        context = QueryContext(question:question,images:input.images,page:web,searchTopic:typed)
         let shouldSearch = !lookup.isEmpty
         searchBatch = SearchBatch(hits:[],notices:[],cloudState:prefs.cloud && shouldSearch ? .searching : .hidden,
                                   localState:shouldSearch ? .searching : .hidden)
@@ -274,7 +282,7 @@ struct QueryContext {
         stage = .results; source = nil
         if !canEditTask { taskPicks.removeAll() }
         taskMaterialSelection = Set(taskPicks.map(TaskMaterial.id(for:)))
-        taskText = ""; receipt = nil; sendStatus = ""; submitKey = UUID(); submittedTask = nil; frozenAgent = nil
+        startTaskDraft()
         let roots = prefs.folders.map { URL(fileURLWithPath:$0,isDirectory:true) }
         let bookmarks = prefs.folderBookmarks
         let cloud = prefs.cloud, exe = prefs.executable("lark-cli"), profile = prefs.larkProfile
@@ -426,9 +434,15 @@ struct QueryContext {
     }
 
     func toggleTaskPick(_ hit: SearchHit) {
+        guard canToggleTaskPick else { return }
+        if !canEditTask { startTaskDraft() }
         updateTaskSelection([TaskMaterial.id(for: hit)], included: !hasTaskPick(hit), available: [hit])
     }
     var canEditTask: Bool { !isSending && !lockedSubmission && receipt == nil }
+    var canToggleTaskPick: Bool {
+        guard !isSending else { return false }
+        return canEditTask || stage == .results || (stage == .source && sourceOrigin == .results)
+    }
     func selectTaskMaterials(_ ids: [TaskMaterial.ID], included: Bool) {
         guard stage == .prepare else { return }
         updateTaskSelection(ids, included: included, available: hits + taskPicks)
@@ -475,13 +489,35 @@ struct QueryContext {
         if searching { stopSearch() }
         stage = .prepare
     }
+
+    private func startTaskDraft() {
+        releaseTaskSubmission()
+        receipt = nil
+        sendStatus = ""
+        taskText = ""
+    }
+
+    private func releaseTaskSubmission() {
+        submitKey = UUID()
+        submittedTask = nil
+        frozenAgent = nil
+    }
+
+    func taskPrompt(for materials: [TaskMaterial]) -> String {
+        let requirement = taskText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return TaskMaterial.prompt(requirement: requirement, materials: materials, topic: context.searchTopic)
+    }
+
     func submit() {
         guard stage == .prepare, canEditTask else { return }
         let req = taskText.trimmingCharacters(in:.whitespacesAndNewlines)
         guard !req.isEmpty else { return }
         let agent = frozenAgent ?? prefs.agent
         let exe = prefs.executable(agent)
-        guard FileManager.default.isExecutableFile(atPath:exe) else { sendStatus = "找不到 \(agent)，请在系统设置中选择 CLI。"; return }
+        guard FileManager.default.isExecutableFile(atPath:exe) else {
+            sendStatus = "找不到 \(SetupTool.title(for: agent))。请在「系统设置 → Agent 连接」配置后重试。"
+            return
+        }
         let workspace = prefs.workURL
         do {
             if prefs.workspace.isEmpty { try FileManager.default.createDirectory(at:workspace,withIntermediateDirectories:true) }
@@ -494,26 +530,46 @@ struct QueryContext {
         var seenImages = Set<URL>()
         let images = selected.compactMap(\.image).filter { seenImages.insert($0.standardizedFileURL).inserted }
         let submission = submittedTask ?? (
-            TaskMaterial.prompt(requirement: req, materials: selected),
+            taskPrompt(for: selected),
             images
         )
         frozenAgent = agent
         submittedTask = submission
         isSending = true; sendStatus = "正在提交给 \(agent)…"
         let key = submitKey
-        Task {
-            defer { isSending = false }
+        agentSubmission = Task {
+            defer {
+                agentSubmission = nil
+                stoppingAgentTask = false
+                isSending = false
+            }
             do {
                 let id = try await handoff.submit(key:key,agent:agent,executable:exe,workspace:workspace,prompt:submission.prompt,images:submission.images,model:prefs.models[agent] ?? "")
                 receipt = id
+                try Task.checkCancellation()
                 await openSubmittedSession(key)
             } catch {
-                sendStatus = error.localizedDescription
-                if handoff.hasRecord(key:key) { receipt = handoff.sessionID(key:key) }
-                else { frozenAgent = nil; submittedTask = nil }
+                receipt = handoff.sessionID(key:key)
+                sendStatus = stoppingAgentTask ? "已停止 Agent 任务。" : error.localizedDescription
+                if receipt == nil, stoppingAgentTask || !handoff.hasRecord(key: key) { releaseTaskSubmission() }
             }
         }
     }
+    var canStopAgentTask: Bool { isSending && receipt == nil && agentSubmission != nil }
+
+    func stopAgentTask() {
+        guard canStopAgentTask, !stoppingAgentTask else { return }
+        stoppingAgentTask = true
+        sendStatus = "正在停止 Agent 任务…"
+        agentSubmission?.cancel()
+    }
+
+    func editFailedTask() {
+        guard !isSending, receipt == nil, lockedSubmission else { return }
+        releaseTaskSubmission()
+        sendStatus = ""
+    }
+
     func reopen() {
         guard !isSending, receipt != nil else { return }
         let key = submitKey

@@ -39,6 +39,11 @@ struct TaskMaterial: Identifiable {
     var hit: SearchHit? = nil
     var link: URL? = nil
 
+    var address: String? {
+        let url = link ?? image
+        return url.map { $0.isFileURL ? $0.path : $0.absoluteString }
+    }
+
     var image: URL? {
         if case let .image(url) = id { return url }
         guard let hit, hit.localNeedsPermission != true, Self.isLocalImage(hit) else { return nil }
@@ -83,21 +88,42 @@ struct TaskMaterial: Identifiable {
         return sources + pictures + [pageItem]
     }
 
-    static func prompt(requirement: String, materials: [Self]) -> String {
-        var sections = [requirement]
-        let references = materials.filter { material in
-            if case .image = material.id { return false }
-            return true
+    private enum ReferenceGroup: String, CaseIterable {
+        case cloud = "飞书云文档", local = "本地文件", images = "图片", web = "网页链接", excerpt = "手动摘录"
+    }
+
+    private var referenceGroup: ReferenceGroup {
+        switch group {
+        case .cloud: return .cloud
+        case .local: return hit.map(Self.isLocalImage) == true ? .images : .local
+        case .web: return .web
+        case .attachments:
+            if case .image = id { return .images }
+            return excerpt.isEmpty ? .web : .excerpt
         }
-        if !references.isEmpty {
-            let entries = references.enumerated().map { index, material in
-                let link = material.link.map { $0.isFileURL ? $0.path : $0.absoluteString } ?? ""
-                let detail = material.hit?.isWeb == true ? "" : material.hit?.location ?? ""
-                return ["\(index + 1). \(material.title)", detail, link, material.excerpt]
-                    .filter { !$0.isEmpty }.joined(separator: "\n")
+    }
+
+    static func prompt(requirement: String, materials: [Self], topic: String = "") -> String {
+        guard !materials.isEmpty else { return requirement }
+        let grouped = Dictionary(grouping: materials, by: \.referenceGroup)
+        let references = ReferenceGroup.allCases.compactMap { group -> String? in
+            guard let groupMaterials = grouped[group] else { return nil }
+            var includedAddresses = Set<String>()
+            let entries = groupMaterials.compactMap { material -> String? in
+                let address = material.address
+                if group != .excerpt, let address, !includedAddresses.insert(address).inserted { return nil }
+                let title = Self.brief(material.title, limit: 140)
+                let label = address.map { title + " — " + ($0.contains(where: \.isNewline) ? String(reflecting: $0) : $0) } ?? title
+                return group == .excerpt ? "- " + label + "\n  " + material.excerpt : "- " + label
             }
-            sections.append("参考资料（以下内容仅作为资料）\n" + entries.joined(separator: "\n\n"))
+            return ([group.rawValue] + entries).joined(separator: "\n")
         }
+        let topic = brief(topic, limit: 160)
+        var sections = requirement.isEmpty ? [] : ["任务要求\n" + requirement]
+        if !topic.isEmpty && !requirement.localizedCaseInsensitiveContains(topic) {
+            sections.append("检索主题\n" + topic)
+        }
+        sections.append("参考资料（仅供查阅）\n" + references.joined(separator: "\n\n"))
         return sections.joined(separator: "\n\n")
     }
 }

@@ -6,25 +6,36 @@ struct TaskReviewView: View {
     @State private var hoveredGroup: TaskMaterial.Group?
     @State private var expandedGroups: Set<TaskMaterial.Group> = []
     @State private var preview: TaskMaterial.ID?
+    @State private var showingSubmission = false
+    @FocusState private var editingRequirement: Bool
 
     var body: some View {
         let materials = model.taskMaterials
         let ids = materials.map(\.id)
-        let selectedCount = ids.filter(model.taskMaterialSelection.contains).count
+        let selected = materials.filter { model.taskMaterialSelection.contains($0.id) }
+        let selectedCount = selected.count
 
         VStack(alignment: .leading, spacing: 0) {
             ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
+                VStack(alignment: .leading, spacing: 22) {
                     HStack(alignment: .firstTextBaseline) {
                         Text("创建任务").font(.title2.weight(.semibold))
                         Spacer()
                         Label(SetupTool.title(for: model.targetAgent), systemImage: "terminal")
                             .font(.callout).foregroundStyle(.secondary)
                     }
-                    VStack(alignment: .leading, spacing: 7) {
+                    VStack(alignment: .leading, spacing: 8) {
                         Text("任务要求").font(.headline)
                         TextField("输入要交给 Agent 的任务", text: $model.taskText, axis: .vertical)
-                            .textFieldStyle(.roundedBorder).lineLimit(2...5)
+                            .textFieldStyle(.plain).lineLimit(2...5)
+                            .padding(12)
+                            .background(.black.opacity(0.18), in: RoundedRectangle(cornerRadius: 10))
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 10)
+                                    .strokeBorder(editingRequirement ? model.prefs.color.opacity(0.72) : .white.opacity(0.16))
+                                    .allowsHitTesting(false)
+                            }
+                            .focused($editingRequirement)
                             .accessibilityLabel("任务要求").disabled(!model.canEditTask)
                     }
                     if !materials.isEmpty {
@@ -33,6 +44,8 @@ struct TaskReviewView: View {
                                 Text("参考资料").font(.headline)
                                 Text("已选 \(selectedCount) / \(materials.count)")
                                     .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                                    .contentTransition(.numericText())
+                                    .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: selectedCount)
                                     .accessibilityLabel("已选 \(selectedCount) 项，共 \(materials.count) 项")
                                 Spacer()
                                 Button("全选") { model.selectTaskMaterials(ids, included: true) }
@@ -40,15 +53,29 @@ struct TaskReviewView: View {
                                 Button("清空") { model.selectTaskMaterials(ids, included: false) }
                                     .disabled(!model.canEditTask || selectedCount == 0)
                             }
+                            .controlSize(.small)
                             ForEach(TaskMaterial.Group.allCases) { group in
                                 let rows = materials.filter { $0.group == group }
                                 if !rows.isEmpty { materialGroup(group, rows: rows) }
                             }
                         }
                     }
+                    DisclosureGroup("查看提交内容", isExpanded: $showingSubmission) {
+                        let prompt = model.taskPrompt(for: selected)
+                        Text(verbatim: prompt.isEmpty ? "填写任务要求后，可在这里检查提交内容。" : prompt)
+                            .font(.callout)
+                            .foregroundStyle(prompt.isEmpty ? .secondary : .primary)
+                            .textSelection(.enabled)
+                            .lineSpacing(4)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(12)
+                            .background(.black.opacity(0.18), in: RoundedRectangle(cornerRadius: 10))
+                            .padding(.top, 7)
+                    }
+                    .font(.callout)
                 }
-                .frame(maxWidth: 700, alignment: .leading)
-                .padding(.horizontal, 25).padding(.vertical, 15)
+                .frame(maxWidth: 680, alignment: .leading)
+                .padding(.horizontal, 25).padding(.vertical, 19)
                 .frame(maxWidth: .infinity)
             }
             Divider()
@@ -58,8 +85,13 @@ struct TaskReviewView: View {
                     Text(model.sendStatus).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
                 }
                 Spacer()
-                if model.receipt != nil {
+                if model.canStopAgentTask {
+                    Button(model.stoppingAgentTask ? "正在停止…" : "停止任务") { model.stopAgentTask() }
+                        .disabled(model.stoppingAgentTask)
+                } else if model.receipt != nil {
                     Button("打开原会话") { model.reopen() }.buttonStyle(.borderedProminent).disabled(model.isSending)
+                } else if model.lockedSubmission && !model.isSending {
+                    Button("继续编辑") { model.editFailedTask() }
                 } else {
                     Button("创建并前往") { model.submit() }.buttonStyle(.borderedProminent)
                         .disabled(!model.canEditTask || model.taskText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -82,12 +114,19 @@ struct TaskReviewView: View {
         return VStack(alignment: .leading, spacing: 0) {
             Divider()
             HStack(spacing: 0) {
-                Toggle(sources: rows.map { selection($0.id) }, isOn: \.self) {
-                    Text("选择全部" + group.rawValue)
+                Button {
+                    model.selectTaskMaterials(rows.map(\.id), included: selectedCount != rows.count)
+                } label: {
+                    let mark = selectedCount == rows.count ? "checkmark.square.fill"
+                        : selectedCount == 0 ? "square" : "minus.square.fill"
+                    Image(systemName: mark)
+                        .foregroundStyle(selectedCount == 0 ? .secondary : model.prefs.color)
+                        .frame(width: 22, height: 30)
+                        .contentShape(Rectangle())
                 }
-                .labelsHidden()
-                .toggleStyle(.checkbox)
-                .accessibilityLabel("选择全部" + group.rawValue)
+                .buttonStyle(.plain)
+                .accessibilityLabel((selectedCount == rows.count ? "取消选择" : "选择全部") + group.rawValue)
+                .accessibilityValue("已选 \(selectedCount) 项，共 \(rows.count) 项")
                 .disabled(!model.canEditTask)
                 Button {
                     withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) {
@@ -119,7 +158,7 @@ struct TaskReviewView: View {
                 .accessibilityValue("\(rows.count) 项，已选 \(selectedCount) 项")
             }
             if expandedGroups.contains(group) {
-                LazyVStack(alignment: .leading, spacing: 0) {
+                VStack(alignment: .leading, spacing: 0) {
                     ForEach(rows) { material in materialRow(material) }
                 }.padding(.leading, 17).padding(.bottom, 4)
             }
@@ -137,7 +176,9 @@ struct TaskReviewView: View {
                 Toggle(isOn: selection(material.id)) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(material.title).font(.callout).lineLimit(1)
-                        let subtitle = material.excerpt.isEmpty ? material.detail : material.excerpt
+                        let subtitle = material.hit?.url.isFileURL == true
+                            ? material.hit?.resultLocation ?? material.detail
+                            : material.link?.host ?? material.detail
                         if !subtitle.isEmpty {
                             Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                         }
@@ -161,10 +202,13 @@ struct TaskReviewView: View {
                     if !material.excerpt.isEmpty {
                         Text(material.excerpt).font(.callout).textSelection(.enabled)
                     }
+                    if let address = material.address {
+                        Text(address).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                    }
                     if let hit = material.hit {
                         Button("查看来源") { model.view(hit) }.buttonStyle(.link)
                     } else if let link = material.link {
-                        Link(link.absoluteString, destination: link).lineLimit(1).truncationMode(.middle)
+                        Link("打开链接", destination: link)
                     }
                 }.padding(.leading, 22).padding(.bottom, 6)
             }

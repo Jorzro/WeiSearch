@@ -80,10 +80,7 @@ struct SettingsView: View {
                             Toggle("登录 Mac 时启动 WeiSearch",isOn:Binding(get:{login},set:setLogin))
                             if !loginNotice.isEmpty { note(loginNotice) }
                             Divider()
-                            Picker("全局快捷键",selection:$prefs.hotkey) {
-                                ForEach(["⌃⌥空格","⌘⇧空格","⌃⌥F","关闭"],id:\.self) { Text($0).tag($0) }
-                            }
-                            if !model.shortcutError.isEmpty { note(model.shortcutError) }
+                            SearchShortcutSetting(prefs: prefs, model: model)
                         }
                         group("悬浮球") {
                             Picker("贴靠位置",selection:$prefs.edge) {

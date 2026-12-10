@@ -275,17 +275,28 @@ struct TaskReferenceButton: View {
     let included: Bool
     let action: () -> Void
     let enabled: Bool
+    let tint: Color
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var hovered = false
 
     var body: some View {
         Button(action: action) {
-            Label(included ? "已带入" : "带入任务", systemImage: included ? "checkmark" : "plus")
+            Label(included ? (hovered && enabled ? "取消带入" : "已带入") : "带入任务",
+                  systemImage: included ? (hovered && enabled ? "minus" : "checkmark") : "plus")
+                .frame(minWidth: 76, maxWidth: 76, minHeight: 23)
+                .contentTransition(.opacity)
         }
         .buttonStyle(.bordered)
+        .buttonBorderShape(.capsule)
         .controlSize(.small)
-        .foregroundStyle(included ? Color.accentColor : Color.primary)
+        .tint(included ? tint : nil)
+        .foregroundStyle(included ? tint : .primary)
         .disabled(!enabled)
+        .onHover { hovered = $0 }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: included)
         .accessibilityLabel((included ? "从任务移除 " : "带入任务 ") + hit.title)
-        .help(included ? "从任务移除" : "在创建任务时自动勾选")
+        .accessibilityValue(included ? "已带入" : "未带入")
+        .help(included ? "再次点击可取消带入" : "在创建任务时自动勾选")
     }
 }
 
@@ -308,7 +319,7 @@ struct ResultsView: View {
                     if model.stage == .results {
                         Label("搜索结果",systemImage:"paperplane.circle.fill").foregroundStyle(prefs.color)
                     } else {
-                        Button {model.back()} label:{Label(model.backTitle,systemImage:"chevron.left").padding(.horizontal,5).frame(minHeight:28).contentShape(Rectangle())}.buttonStyle(.plain).help("返回"+model.backTitle).disabled(model.isSending)
+                        Button {model.back()} label:{Label(model.backTitle,systemImage:"chevron.left").padding(.horizontal,5).frame(minHeight:28).contentShape(Rectangle())}.buttonStyle(.plain).help("返回"+model.backTitle)
                     }
                     Spacer()
                     if model.stage == .source, let hit = model.source {
@@ -347,7 +358,7 @@ struct ResultsView: View {
                 }.padding(.horizontal,25).padding(.top,13)
             }
             ScrollView {
-                LazyVStack(alignment:.leading,spacing:8) {
+                VStack(alignment:.leading,spacing:8) {
                     let batch = model.searchBatch
                     if batch.cloudState != .hidden {
                         resultGroup(.cloud,title:"飞书云文档",symbol:"doc.text",tint:prefs.color,state:batch.cloudState,
@@ -380,6 +391,8 @@ struct ResultsView: View {
                     if !model.taskMaterialSelection.isEmpty {
                         Text("已带入 \(model.taskMaterialSelection.count) 项")
                             .font(.caption).monospacedDigit().foregroundStyle(secondary)
+                            .contentTransition(.numericText())
+                            .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: model.taskMaterialSelection.count)
                     }
                     Button("去创建任务") { model.prepare() }
                         .buttonStyle(MainAction(tone: prefs.color)).help("用搜索结果准备任务")
@@ -478,7 +491,8 @@ struct ResultsView: View {
 
     private func taskReferenceButton(_ hit: SearchHit) -> TaskReferenceButton {
         TaskReferenceButton(hit: hit, included: model.hasTaskPick(hit),
-                            action: { model.toggleTaskPick(hit) }, enabled: model.canEditTask)
+                            action: { model.toggleTaskPick(hit) }, enabled: model.canToggleTaskPick,
+                            tint: prefs.color)
     }
 
     private func fileOrDocumentCard(_ hit: SearchHit, tint: Color) -> some View {

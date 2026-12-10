@@ -1,6 +1,7 @@
 import ImageIO
 import UniformTypeIdentifiers
 import AppKit
+import Darwin
 import Foundation
 
 private struct HandoffRecord: Codable {
@@ -24,6 +25,11 @@ private func agentErrorCategory(_ text: String) -> String? {
 
 @MainActor final class AgentHandoff: ObservableObject {
     private let folder = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("VibeCoding/Handoffs")
+    private var runningProcess: Process?
+
+    func terminateRunningProcess() {
+        if let runningProcess, runningProcess.isRunning { runningProcess.terminate() }
+    }
     private func failure(_ message: String) -> NSError {
         NSError(domain: "AgentHandoff", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
     }
@@ -43,6 +49,7 @@ private func agentErrorCategory(_ text: String) -> String? {
         try JSONDecoder().decode(HandoffRecord.self, from: Data(contentsOf: file(key)))
     }
     func submit(key: UUID, agent: String, executable: String, workspace: URL, prompt: String, images: [URL], model: String = "") async throws -> String {
+        try Task.checkCancellation()
         if FileManager.default.fileExists(atPath: file(key).path) {
             let previous = try record(key)
             guard previous.completed == true, let id = previous.session else {
@@ -87,6 +94,17 @@ private func agentErrorCategory(_ text: String) -> String? {
         }.value
         let stdin = temp.appendingPathComponent("input")
         try input.write(to: stdin)
+        let output = temp.appendingPathComponent("output")
+        let diagnostics = temp.appendingPathComponent("diagnostics")
+        try Data().write(to: output)
+        try Data().write(to: diagnostics)
+        let stdout = try FileHandle(forWritingTo: output)
+        let stderr = try FileHandle(forWritingTo: diagnostics)
+        let outputReader = try FileHandle(forReadingFrom: output)
+        let diagnosticReader = try FileHandle(forReadingFrom: diagnostics)
+        defer {
+            for handle in [stdout, stderr, outputReader, diagnosticReader] { try? handle.close() }
+        }
         let process = Process()
         process.environment = env
         process.currentDirectoryURL = workspace
@@ -105,27 +123,17 @@ private func agentErrorCategory(_ text: String) -> String? {
         case .lark: throw failure("未知 Agent")
         }
         process.standardInput = try FileHandle(forReadingFrom: stdin)
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        let diagnostics = Pipe()
-        process.standardError = diagnostics
+        // Regular files let us stop waiting even when a CLI child inherits its output.
+        process.standardOutput = stdout
+        process.standardError = stderr
+        try Task.checkCancellation()
         try JSONEncoder().encode(entry).write(to: file(key), options: .withoutOverwriting)
         do { try process.run() } catch { try FileManager.default.removeItem(at: file(key)); throw error }
-        let diagnosticResult = Task.detached { () -> String? in
-            var category: String?
-            while let bytes = try? diagnostics.fileHandleForReading.read(upToCount: 8192), !bytes.isEmpty {
-                if let found = agentErrorCategory(String(decoding: bytes, as: UTF8.self)) { category = found }
-            }
-            return category
-        }
-        let deadline = Task {
-            try await Task.sleep(nanoseconds: 600_000_000_000)
-            if process.isRunning { process.terminate() }
-        }
-        defer { deadline.cancel() }
+        runningProcess = process
+        defer { runningProcess = nil }
         var reportedError: String?
-        for try await line in pipe.fileHandleForReading.bytes.lines {
-            guard let event = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any] else { continue }
+        func receive(_ line: Data.SubSequence) throws {
+            guard let event = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { return }
             let error = event["error"] as? [String: Any]
             let detail = event["message"] as? String ?? error?["message"] as? String
                 ?? (error?["data"] as? [String: Any])?["message"] as? String ?? event["result"] as? String ?? ""
@@ -133,7 +141,7 @@ private func agentErrorCategory(_ text: String) -> String? {
                 reportedError = agentErrorCategory(detail) ?? "Agent 报告执行失败"
             }
             if event["type"] as? String == "turn.completed" { reportedError = nil }
-            guard entry.session == nil else { continue }
+            guard entry.session == nil else { return }
             let id = event[tool == .codex ? "thread_id" : tool == .opencode ? "sessionID" : "session_id"]
             let session = id as? String ?? (tool == .codebuddy ? event["sessionId"] as? String : nil)
             if let session, validSession(session,tool) {
@@ -141,8 +149,54 @@ private func agentErrorCategory(_ text: String) -> String? {
                 try JSONEncoder().encode(entry).write(to: file(key), options:.atomic)
             }
         }
-        await Task.detached { process.waitUntilExit() }.value
-        let stderrCategory = await diagnosticResult.value
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .seconds(600))
+        var idleDeadline = clock.now.advanced(by: .seconds(180))
+        var pending = Data()
+        func readEvents() throws {
+            guard let bytes = try outputReader.read(upToCount: 65536), !bytes.isEmpty else { return }
+            idleDeadline = clock.now.advanced(by: .seconds(180))
+            pending.append(bytes)
+            var start = pending.startIndex
+            while let newline = pending[start...].firstIndex(of: 10) {
+                try receive(pending[start..<newline])
+                start = pending.index(after: newline)
+            }
+            pending.removeSubrange(..<start)
+        }
+        do {
+            while process.isRunning {
+                try Task.checkCancellation()
+                try readEvents()
+                guard clock.now < deadline, clock.now < idleDeadline else {
+                    throw failure("等待 Agent 超时，请检查登录状态后重试")
+                }
+                try await Task.sleep(for: .milliseconds(100))
+            }
+            try Task.checkCancellation()
+            let offset = try outputReader.offset()
+            let end = try outputReader.seekToEnd()
+            try outputReader.seek(toOffset: offset)
+            while try outputReader.offset() < end { try readEvents() }
+            if !pending.isEmpty { try receive(pending[...]) }
+        } catch {
+            let cancelled = error is CancellationError
+            if process.isRunning {
+                process.terminate()
+                await Task.detached {
+                    try? await Task.sleep(for: .milliseconds(500))
+                    if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+                }.value
+            }
+            let reason = cancelled ? "已停止 Agent 任务" : error.localizedDescription
+            entry.failureReason = reason
+            entry.completed = false
+            try JSONEncoder().encode(entry).write(to: file(key), options: .atomic)
+            throw failure(reason + "。")
+        }
+        let diagnosticSize = try diagnosticReader.seekToEnd()
+        try diagnosticReader.seek(toOffset: diagnosticSize > 65536 ? diagnosticSize - 65536 : 0)
+        let stderrCategory = agentErrorCategory(String(decoding: try diagnosticReader.readToEnd() ?? Data(), as: UTF8.self))
         guard process.terminationStatus == 0, reportedError == nil, let id = entry.session else {
             let reason = reportedError ?? stderrCategory ?? "Agent 首轮未完成（退出码 \(process.terminationStatus)）"
             entry.failureReason = reason
