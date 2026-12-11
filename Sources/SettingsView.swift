@@ -21,10 +21,11 @@ enum PrefSection: String, CaseIterable, Identifiable {
 private struct SettingsRowStyle: ButtonStyle {
     var selected = false
     var horizontalInset: CGFloat = 0
+    @Environment(\.searchPalette) private var palette
     @State private var hovered = false
 
     func makeBody(configuration: Configuration) -> some View {
-        let tint = selected ? Color.accentColor : Color.primary
+        let tint = selected ? palette.accent : palette.ink
         let opacity = selected ? (configuration.isPressed ? 0.34 : hovered ? 0.27 : 0.20)
                                : (configuration.isPressed ? 0.13 : hovered ? 0.07 : 0)
         configuration.label
@@ -47,6 +48,7 @@ struct SettingsView: View {
     @State private var checked: [String:String] = [:]
     @State private var accountState: [String:String] = [:]
     @State private var currentChecks: Set<String> = []
+    @State private var configuringConnection = false
     var body: some View {
         HSplitView {
             if model.settingsSidebarVisible {
@@ -97,19 +99,35 @@ struct SettingsView: View {
                         }
                     case .appearance:
                         group("玻璃浮窗") {
-                            Picker("主题色",selection:$prefs.theme) {
-                                ForEach(["冰川蓝","翡翠青","鸢尾紫"],id:\.self) { Text($0).tag($0) }
+                            Picker("外观模式", selection: $prefs.appearance) {
+                                ForEach(SearchAppearance.allCases) { mode in Text(mode.title).tag(mode) }
+                            }.pickerStyle(.segmented)
+                            Picker("主题色", selection: $prefs.theme) {
+                                ForEach(SearchTheme.allCases) { theme in Text(theme.rawValue).tag(theme) }
                             }.pickerStyle(.segmented)
                             Divider()
-                            HStack { Text("不透明度"); Slider(value:$prefs.opacity,in:0.32...0.94); Text("\(Int(prefs.opacity*100))%").monospacedDigit().frame(width:42) }
-                            GlassPanel(prefs:prefs) {
-                                HStack {
-                                    Image(systemName:"text.magnifyingglass").foregroundStyle(prefs.color)
-                                    Text("搜索结果与引用原文").font(.system(size:14,weight:.medium))
-                                    Spacer()
-                                }.padding(.horizontal,18)
-                            }.frame(height:58)
-                            note("主题与透明度即时应用到悬浮球、搜索和结果窗口。")
+                            LabeledContent("不透明度") {
+                                HStack(spacing: 8) {
+                                    Slider(value: $prefs.opacity, in: Preferences.opacityRange) { Text("浮窗不透明度") }
+                                        .labelsHidden()
+                                    Text("\(Int(prefs.opacity * 100))%").monospacedDigit()
+                                        .foregroundStyle(.secondary).frame(width: 42, alignment: .trailing)
+                                }.frame(maxWidth: 240)
+                            }
+                            appearancePreview
+                        }
+                        group("悬浮球") {
+                            LabeledContent("大小") {
+                                HStack(spacing: 8) {
+                                    Slider(value: $prefs.orbSize, in: OrbSize.range, step: 1) {
+                                        Text("悬浮球大小")
+                                    }.labelsHidden()
+                                    Text("\(Int(prefs.orbSize.rounded())) pt")
+                                        .monospacedDigit().foregroundStyle(.secondary)
+                                        .frame(width: 48, alignment: .trailing)
+                                        .accessibilityHidden(true)
+                                }.frame(maxWidth: 240)
+                            }
                         }
                     case .search:
                         group("本机全局搜索") {
@@ -137,7 +155,11 @@ struct SettingsView: View {
                         group("飞书云文档") {
                             Toggle("同时搜索当前飞书账号的云文档",isOn:$prefs.cloud)
                             tool("lark-cli")
-                            Button("检查账号与搜索权限"){checkAccount("lark-cli")}.help("检查飞书账号与搜索权限")
+                            HStack(spacing: 8) {
+                                Button("连接飞书…") { setupConnection("lark-cli", using: model.repairLark) }
+                                    .disabled(configuringConnection || model.recoveringCloud)
+                                Button("检查账号与搜索权限") { checkAccount("lark-cli") }.help("检查飞书账号与搜索权限")
+                            }
                             if let status=accountState["lark-cli"] {note(status)}
                             note("使用本机飞书 CLI 的用户身份；实际可搜索、可打开的文档取决于该账号权限。")
                         }
@@ -158,7 +180,11 @@ struct SettingsView: View {
                             }.pickerStyle(.segmented)
                             TextField("模型（留空沿用 CLI）", text:Binding(get:{prefs.models[prefs.agent] ?? ""},set:{prefs.models[prefs.agent]=$0.trimmingCharacters(in:.whitespacesAndNewlines)}))
                                 .textFieldStyle(.roundedBorder)
-                            Button("检查当前 Agent 登录态"){checkAccount(prefs.agent)}.help("检查当前 Agent 登录状态")
+                            HStack(spacing: 8) {
+                                Button("配置 Agent…") { setupConnection(prefs.agent, using: model.repairAgent) }
+                                    .disabled(configuringConnection || model.recoveringCloud)
+                                Button("检查当前 Agent 登录态") { checkAccount(prefs.agent) }.help("检查当前 Agent 登录状态")
+                            }
                             if let status=accountState[prefs.agent] {note(status)}
                             LabeledContent("工作目录") { Text(prefs.workURL.path).lineLimit(2).truncationMode(.middle) }
                             Button("选择工作目录…") { prefs.pickWorkspace() }.help("选择 Agent 工作目录")
@@ -178,10 +204,28 @@ struct SettingsView: View {
                 }.padding(22).frame(maxWidth:.infinity,alignment:.leading)
             }.id(section).background(Color(nsColor:.windowBackgroundColor))
         }.frame(minWidth:620,minHeight:410)
+        .searchAppearance(prefs.palette)
         .onReceive(NotificationCenter.default.publisher(for:NSApplication.didBecomeActiveNotification)) { _ in
             login = SMAppService.mainApp.status == .enabled; permissionTick += 1
         }
     }
+    private var appearancePreview: some View {
+        HStack(spacing: 12) {
+            ThemedOrb(palette: prefs.palette, opacity: prefs.opacity)
+                .frame(width: 38, height: 38)
+            GlassPanel(prefs: prefs) {
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass").foregroundStyle(prefs.color)
+                    Text("搜索飞书与本地资料").font(.callout)
+                    Spacer()
+                    Image(systemName: "globe").foregroundStyle(prefs.color)
+                }.padding(.horizontal, 13)
+            }.frame(height: 42)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("预览：\(prefs.appearance.title)\(prefs.theme.rawValue)")
+    }
+
     private var avState: String {
         switch AVCaptureDevice.authorizationStatus(for:.audio) { case .authorized:return "已允许"; case .notDetermined:return "尚未询问"; default:return "未允许" }
     }
@@ -235,6 +279,16 @@ struct SettingsView: View {
                 : "CLI 无法运行"
         }
     }
+    private func setupConnection(_ name: String, using setup: @escaping () async -> Bool) {
+        configuringConnection = true
+        Task {
+            defer { configuringConnection = false }
+            let connected = await setup()
+            let target = name == "lark-cli" ? name : prefs.agent
+            accountState[target] = connected ? "已连接" : "尚未完成配置"
+        }
+    }
+
     private func checkAccount(_ name:String) {
         let path=prefs.executable(name)
         accountState[name]="检查中…"

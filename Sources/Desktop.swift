@@ -33,11 +33,15 @@ private final class PanelHost<Content:View>: NSHostingView<Content> {
         .flatMap(NSImage.init(contentsOf:))
 }
 
+private final class OrbFaceHost: NSHostingView<ThemedOrb> {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
 private final class Orb: NSView {
     override func acceptsFirstMouse(for event:NSEvent?) -> Bool { true }
     override var mouseDownCanMoveWindow: Bool { false }
     override func accessibilityPerformPress() -> Bool { click(); return true }
-    var tint: NSColor?
+    private var face: OrbFaceHost?
     var click = {}
     var settle = {}
     var start = NSPoint.zero, origin = NSPoint.zero
@@ -61,19 +65,27 @@ private final class Orb: NSView {
             addCursorRect(NSRect(x:gripWidth,y:y,width:bounds.width-2*gripWidth,height:gripWidth),cursor:.resizeUpDown)
         }
     }
-    override func draw(_ rect:NSRect) {
-        if let image = OrbArtwork.image {
-            NSGraphicsContext.current?.imageInterpolation = .high
-            image.draw(in:bounds,from:.zero,operation:.sourceOver,fraction:1)
-        }
-        if let tint {
-            let rim = NSBezierPath(ovalIn:bounds.insetBy(dx:bounds.width*0.055,dy:bounds.height*0.055))
-            tint.withAlphaComponent(0.8).setStroke()
-            rim.lineWidth = 1.2
-            rim.stroke()
+    func apply(palette: SearchPalette, opacity: Double) {
+        let view = ThemedOrb(palette: palette, opacity: opacity)
+        if let face {
+            face.rootView = view
+        } else {
+            let face = OrbFaceHost(rootView: view)
+            face.sizingOptions = []
+            face.frame = bounds
+            face.autoresizingMask = [.width, .height]
+            addSubview(face)
+            self.face = face
         }
     }
-    override func mouseDown(with event:NSEvent) { resizeSide=side(at:convert(event.locationInWindow,from:nil)); initialFrame=window!.frame; start=NSEvent.mouseLocation; origin=window!.frame.origin; dragged=false }
+    override func mouseDown(with event: NSEvent) {
+        guard let window else { return }
+        resizeSide = side(at: convert(event.locationInWindow, from: nil))
+        initialFrame = window.frame
+        start = NSEvent.mouseLocation
+        origin = initialFrame.origin
+        dragged = false
+    }
     override func mouseDragged(with event:NSEvent) {
         let p=NSEvent.mouseLocation
         if hypot(p.x-start.x,p.y-start.y)>3 { dragged=true }
@@ -81,7 +93,7 @@ private final class Orb: NSView {
             let dx=p.x-start.x,dy=p.y-start.y
             let delta:CGFloat
             switch side {case .minX:delta = -dx;case .maxX:delta = dx;case .minY:delta = -dy;default:delta = dy}
-            let size=max(42,min(110,initialFrame.width+delta))
+            let size = CGFloat(OrbSize.clamped(Double(initialFrame.width + delta)))
             let x=side == .minX ? initialFrame.maxX-size:initialFrame.minX
             let y=side == .minY ? initialFrame.maxY-size:initialFrame.minY
             window?.setFrame(NSRect(x:x,y:y,width:size,height:size),display:true)
@@ -149,8 +161,7 @@ private final class Orb: NSView {
     func applicationDidFinishLaunching(_ notification:Notification) {
         NSApp.setActivationPolicy(.regular)
         DistributedNotificationCenter.default().addObserver(self,selector:#selector(openSearchSurface),name:Self.reopenSearch,object:String(ProcessInfo.processInfo.processIdentifier))
-        let saved=UserDefaults.standard.double(forKey:"orb.size")
-        let size=saved>0 ? max(42,min(110,saved)):54
+        let size = CGFloat(prefs.orbSize)
         ball = panel(size,size,false,nonactivating:true)
         ball.acceptsKeyboard = false
         ball.isMovableByWindowBackground = false
@@ -179,7 +190,14 @@ private final class Orb: NSView {
         orb.setAccessibilityLabel("WeiSearch 悬浮球")
         orb.toolTip = "展开搜索（右键打开菜单）"
         orb.setAccessibilityHelp("点击展开搜索，右键打开 WeiSearch 菜单")
-        orb.click={self.openSearchSurface()}; orb.settle={self.snap()}; orb.menu=menu(); ball.contentView=orb
+        orb.click = { self.openSearchSurface() }
+        orb.settle = {
+            self.snap()
+            let size = Double(self.ball.frame.width)
+            if size != self.prefs.orbSize { self.prefs.orbSize = size }
+        }
+        orb.menu = menu()
+        ball.contentView = orb
         let screen=NSScreen.main?.visibleFrame ?? .zero
         let stored=UserDefaults.standard.string(forKey:"orb.origin")
         ball.setFrameOrigin(stored.map(NSPointFromString) ?? NSPoint(x:screen.maxX-58,y:screen.midY))
@@ -211,7 +229,8 @@ private final class Orb: NSView {
             self.model.settingsSection = .webSearch
             self.preferences()
         }
-        model.repairLark={ await self.preflight.reconnectLark() }
+        model.repairLark = { [weak self] in await self?.preflight.reconnectLark() ?? false }
+        model.repairAgent = { [weak self] in await self?.preflight.reconnectAgent() ?? false }
         let bar=NSMenu(); bar.addItem(withTitle:"",action:nil,keyEquivalent:"").submenu=menu()
         let edit=NSMenu(title:"编辑")
         for (title,key,action) in [("剪切","x","cut:"),("复制","c","copy:"),("全选","a","selectAll:")] { edit.addItem(withTitle:title,action:Selector(action),keyEquivalent:key) }
@@ -235,11 +254,20 @@ private final class Orb: NSView {
         }
         changeShortcut(to: prefs.hotkey)
         prefs.$edge.sink {self.snap($0)}.store(in:&bag)
-        prefs.$theme.sink { theme in
-            orb.tint = theme=="翡翠青" ? .systemMint : (theme=="鸢尾紫" ? .systemPurple:nil)
-            orb.needsDisplay=true
+        prefs.$orbSize.removeDuplicates().dropFirst().sink { [weak self] size in
+            guard let self, Double(self.ball.frame.width) != size else { return }
+            self.snap(size: CGFloat(size))
         }.store(in:&bag)
-        prefs.$opacity.sink {self.ball.alphaValue=0.65+0.35*$0}.store(in:&bag)
+        prefs.$appearance.removeDuplicates().sink { [weak self] appearance in
+            guard let self else { return }
+            for window in [self.ball!, self.composer!, self.results!, self.settings!] as [NSWindow] {
+                window.appearance = appearance.windowAppearance
+            }
+        }.store(in: &bag)
+        Publishers.CombineLatest3(prefs.$appearance, prefs.$theme, prefs.$opacity)
+            .sink { [weak orb] appearance, theme, opacity in
+                orb?.apply(palette: SearchPalette(appearance: appearance, theme: theme), opacity: opacity)
+            }.store(in: &bag)
         localKeys = NSEvent.addLocalMonitorForEvents(matching:.keyDown) { event in
             let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
             if modifiers == .command, event.charactersIgnoringModifiers == "v", self.pasteSearchImage() {
@@ -273,7 +301,8 @@ private final class Orb: NSView {
         }
     }
     private func initializeAndLaunch() async {
-        guard await preflight.completeInitialization() else { NSApp.terminate(nil); return }
+        await preflight.completeInitialization()
+        guard !Task.isCancelled else { return }
         prefs.initializationCompleted = true
         finishLaunch()
     }
@@ -546,18 +575,43 @@ private final class Orb: NSView {
     private func fit(_ w:NSWindow,_ screen:NSScreen?){
         guard !w.styleMask.contains(.fullScreen) else {return}
         guard let f=(screen ?? NSScreen.main)?.visibleFrame else{return}
-        var r=w.frame;r.size.width=min(r.width,f.width);r.size.height=min(r.height,f.height)
-        r.origin.x=max(f.minX,min(r.minX,f.maxX-r.width));r.origin.y=max(f.minY,min(r.minY,f.maxY-r.height))
-        if r != w.frame { w.setFrame(r,display:true) }
+        let frame = fittedFrame(w.frame, in: f)
+        if frame != w.frame { w.setFrame(frame, display: true) }
     }
-    private func snap(_ edge:String?=nil){
-        guard let screen=ball.screen ?? NSScreen.main else{return};fit(ball,screen)
-        let f=screen.visibleFrame,r=ball.frame
-        let distances=[("左侧",r.minX-f.minX),("右侧",f.maxX-r.maxX),("下边",r.minY-f.minY),("上边",f.maxY-r.maxY)]
-        let chosen=edge ?? prefs.edge;var p=r.origin
-        let nearest=distances.min(by:{$0.1<$1.1})!
-        switch chosen=="自由贴边" ? (nearest.1<22 ? nearest.0:""):chosen {
-        case "左侧":p.x=f.minX;case "右侧":p.x=f.maxX-r.width;case "上边":p.y=f.maxY-r.height;case "下边":p.y=f.minY;default:break
-        };ball.setFrameOrigin(p);UserDefaults.standard.set(r.width,forKey:"orb.size");UserDefaults.standard.set(NSStringFromPoint(p),forKey:"orb.origin")
+
+    private func fittedFrame(_ original: NSRect, in bounds: NSRect) -> NSRect {
+        var frame = original
+        frame.size.width = min(frame.width, bounds.width)
+        frame.size.height = min(frame.height, bounds.height)
+        frame.origin.x = max(bounds.minX, min(frame.minX, bounds.maxX - frame.width))
+        frame.origin.y = max(bounds.minY, min(frame.minY, bounds.maxY - frame.height))
+        return frame
+    }
+
+    private func snap(_ edge: String? = nil, size: CGFloat? = nil) {
+        guard let screen = ball.screen ?? NSScreen.main else { return }
+        let bounds = screen.visibleFrame
+        var frame = fittedFrame(ball.frame, in: bounds)
+        var placement = edge ?? prefs.edge
+        if placement == "自由贴边" {
+            let distances = [("左侧", frame.minX - bounds.minX), ("右侧", bounds.maxX - frame.maxX),
+                             ("下边", frame.minY - bounds.minY), ("上边", bounds.maxY - frame.maxY)]
+            if let nearest = distances.min(by: { $0.1 < $1.1 }), nearest.1 < 22 {
+                placement = nearest.0
+            }
+        }
+        if let size {
+            frame = fittedFrame(NSRect(x: frame.midX - size / 2, y: frame.midY - size / 2,
+                                       width: size, height: size), in: bounds)
+        }
+        switch placement {
+        case "左侧": frame.origin.x = bounds.minX
+        case "右侧": frame.origin.x = bounds.maxX - frame.width
+        case "上边": frame.origin.y = bounds.maxY - frame.height
+        case "下边": frame.origin.y = bounds.minY
+        default: break
+        }
+        if frame != ball.frame { ball.setFrame(frame, display: true) }
+        UserDefaults.standard.set(NSStringFromPoint(frame.origin), forKey: "orb.origin")
     }
 }

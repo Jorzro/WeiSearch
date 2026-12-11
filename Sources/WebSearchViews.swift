@@ -9,7 +9,7 @@ struct WebSearchButton: View {
     var body: some View {
         Control(model: model, prefs: prefs)
             .frame(width: 27, height: 28)
-            .background(model.webSearchEnabled ? prefs.color.opacity(0.24) : Color.white.opacity(0.065),
+            .background(model.webSearchEnabled ? prefs.palette.selected : prefs.palette.control,
                         in: RoundedRectangle(cornerRadius: 7))
             .buttonHint("网络搜索")
     }
@@ -76,7 +76,7 @@ struct WebSearchButton: View {
             owner.model = model
             button.image = NSImage(systemSymbolName: "globe", accessibilityDescription: "网络搜索")
             button.state = model.webSearchEnabled ? .on : .off
-            button.contentTintColor = model.webSearchEnabled ? NSColor(prefs.color) : NSColor.white.withAlphaComponent(0.72)
+            button.contentTintColor = NSColor(model.webSearchEnabled ? prefs.color : prefs.palette.ink)
             button.setAccessibilityValue(model.webSearchEnabled ? "开启" : "关闭")
         }
     }
@@ -556,6 +556,7 @@ struct WebSearchResultCard: View {
     let open: () -> Void
     let copy: () -> Void
     let taskReference: TaskReferenceButton
+    @Environment(\.searchPalette) private var palette
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -574,20 +575,20 @@ struct WebSearchResultCard: View {
                 .accessibilityHint("在 WeiSearch 中预览")
                 Text(hit.resultLocation)
                     .font(.caption)
-                    .foregroundStyle(.white.opacity(0.75))
+                    .foregroundStyle(palette.secondary)
                     .lineLimit(1)
             }
             if !hit.snippet.isEmpty {
                 Text(hit.snippet)
                     .font(.callout)
-                    .foregroundStyle(.white.opacity(0.90))
+                    .foregroundStyle(palette.ink)
                     .lineLimit(3)
                     .lineSpacing(3)
             }
             HStack(spacing: 8) {
-                Button(action: preview) { Label("预览", systemImage: "doc.text").foregroundStyle(.white) }
-                Button(action: open) { Label("在浏览器打开", systemImage: "arrow.up.right").foregroundStyle(.white) }
-                Button(action: copy) { Label("复制链接", systemImage: "link").foregroundStyle(.white) }
+                Button(action: preview) { Label("预览", systemImage: "doc.text").foregroundStyle(palette.ink) }
+                Button(action: open) { Label("在浏览器打开", systemImage: "arrow.up.right").foregroundStyle(palette.ink) }
+                Button(action: copy) { Label("复制链接", systemImage: "link").foregroundStyle(palette.ink) }
                 Spacer()
                 taskReference
             }
@@ -596,8 +597,8 @@ struct WebSearchResultCard: View {
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.black.opacity(0.20), in: RoundedRectangle(cornerRadius: 12))
-        .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(.white.opacity(0.19)).allowsHitTesting(false) }
+        .background(taskReference.included ? palette.selected : palette.card, in: RoundedRectangle(cornerRadius: 12))
+        .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(palette.border).allowsHitTesting(false) }
         .contextMenu {
             Button("预览", action: preview)
             Button("在浏览器打开", action: open)

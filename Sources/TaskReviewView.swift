@@ -2,6 +2,7 @@ import SwiftUI
 
 struct TaskReviewView: View {
     @ObservedObject var model: DeskModel
+    @Environment(\.searchPalette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hoveredGroup: TaskMaterial.Group?
     @State private var expandedGroups: Set<TaskMaterial.Group> = []
@@ -29,10 +30,10 @@ struct TaskReviewView: View {
                         TextField("输入要交给 Agent 的任务", text: $model.taskText, axis: .vertical)
                             .textFieldStyle(.plain).lineLimit(2...5)
                             .padding(12)
-                            .background(.black.opacity(0.18), in: RoundedRectangle(cornerRadius: 10))
+                            .background(palette.field, in: RoundedRectangle(cornerRadius: 10))
                             .overlay {
                                 RoundedRectangle(cornerRadius: 10)
-                                    .strokeBorder(editingRequirement ? model.prefs.color.opacity(0.72) : .white.opacity(0.16))
+                                    .strokeBorder(editingRequirement ? palette.accent.opacity(0.72) : palette.border)
                                     .allowsHitTesting(false)
                             }
                             .focused($editingRequirement)
@@ -69,7 +70,7 @@ struct TaskReviewView: View {
                             .lineSpacing(4)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(12)
-                            .background(.black.opacity(0.18), in: RoundedRectangle(cornerRadius: 10))
+                            .background(palette.field, in: RoundedRectangle(cornerRadius: 10))
                             .padding(.top, 7)
                     }
                     .font(.callout)
@@ -89,11 +90,11 @@ struct TaskReviewView: View {
                     Button(model.stoppingAgentTask ? "正在停止…" : "停止任务") { model.stopAgentTask() }
                         .disabled(model.stoppingAgentTask)
                 } else if model.receipt != nil {
-                    Button("打开原会话") { model.reopen() }.buttonStyle(.borderedProminent).disabled(model.isSending)
+                    Button("打开原会话") { model.reopen() }.buttonStyle(MainAction()).disabled(model.isSending)
                 } else if model.lockedSubmission && !model.isSending {
                     Button("继续编辑") { model.editFailedTask() }
                 } else {
-                    Button("创建并前往") { model.submit() }.buttonStyle(.borderedProminent)
+                    Button("创建并前往") { model.submit() }.buttonStyle(MainAction())
                         .disabled(!model.canEditTask || model.taskText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
@@ -120,7 +121,7 @@ struct TaskReviewView: View {
                     let mark = selectedCount == rows.count ? "checkmark.square.fill"
                         : selectedCount == 0 ? "square" : "minus.square.fill"
                     Image(systemName: mark)
-                        .foregroundStyle(selectedCount == 0 ? .secondary : model.prefs.color)
+                        .foregroundStyle(selectedCount == 0 ? palette.secondary : palette.accent)
                         .frame(width: 22, height: 30)
                         .contentShape(Rectangle())
                 }
@@ -146,7 +147,7 @@ struct TaskReviewView: View {
                     }
                     .frame(maxWidth: .infinity, minHeight: 34)
                     .padding(.leading, 6)
-                    .background(.white.opacity(hoveredGroup == group ? 0.07 : 0), in: RoundedRectangle(cornerRadius: 6))
+                    .background(hoveredGroup == group ? palette.control : .clear, in: RoundedRectangle(cornerRadius: 6))
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)

@@ -88,11 +88,23 @@ enum InstalledTool {
     }
 }
 
+enum OrbSize {
+    static let range = 42.0...110.0
+    static let standard = 54.0
+
+    static func clamped(_ size: Double) -> Double {
+        min(max(size, range.lowerBound), range.upperBound)
+    }
+}
+
 @MainActor final class Preferences: ObservableObject {
+    static let opacityRange = 0.32...0.94
     private let d: UserDefaults
     @Published var hotkey: SearchShortcut { didSet { d.set(try? JSONEncoder().encode(hotkey),forKey:"hotkey") } }
     @Published var edge: String { didSet { d.set(edge,forKey:"edge") } }
-    @Published var theme: String { didSet { d.set(theme,forKey:"theme") } }
+    @Published var orbSize: Double { didSet { d.set(orbSize, forKey: "orb.size") } }
+    @Published var appearance: SearchAppearance { didSet { d.set(appearance.rawValue, forKey: "appearance") } }
+    @Published var theme: SearchTheme { didSet { d.set(theme.rawValue, forKey: "theme") } }
     @Published var opacity: Double { didSet { d.set(opacity,forKey:"opacity") } }
     @Published var cloud: Bool { didSet { d.set(cloud,forKey:"cloud") } }
     @Published var folders: [String] { didSet { d.set(folders,forKey:"folders") } }
@@ -121,8 +133,14 @@ enum InstalledTool {
             ?? SearchShortcut(legacy: defaults.string(forKey: "hotkey"))
         hotkey = storedShortcut.reservedAction == nil ? storedShortcut : .standard
         edge = defaults.string(forKey:"edge") ?? "自由贴边"
-        theme = defaults.string(forKey:"theme") ?? "冰川蓝"
-        opacity = defaults.object(forKey:"opacity") as? Double ?? 0.68
+        let savedOrbSize = defaults.double(forKey: "orb.size")
+        orbSize = savedOrbSize.isFinite && savedOrbSize > 0 ? OrbSize.clamped(savedOrbSize) : OrbSize.standard
+        appearance = defaults.string(forKey: "appearance").flatMap(SearchAppearance.init(rawValue:)) ?? .dark
+        theme = defaults.string(forKey: "theme").flatMap(SearchTheme.init(rawValue:)) ?? .glacier
+        let savedOpacity = defaults.object(forKey: "opacity") as? Double ?? 0.68
+        opacity = savedOpacity.isFinite
+            ? min(max(savedOpacity, Self.opacityRange.lowerBound), Self.opacityRange.upperBound)
+            : 0.68
         cloud = defaults.object(forKey:"cloud") as? Bool ?? true
         folders = defaults.stringArray(forKey:"folders") ?? []
         folderBookmarks = defaults.dictionary(forKey:"folderBookmarks") as? [String:Data] ?? [:]
@@ -135,13 +153,8 @@ enum InstalledTool {
         webSearchEnabled = defaults.bool(forKey: "webSearchEnabled")
         if hotkey != storedShortcut { defaults.set(try? JSONEncoder().encode(hotkey), forKey: "hotkey") }
     }
-    var color: Color {
-        switch theme {
-        case "翡翠青": return Color(red:0.57, green:0.91, blue:0.78)
-        case "鸢尾紫": return Color(red:0.79, green:0.74, blue:1)
-        default: return Color(red:0.62, green:0.84, blue:1)
-        }
-    }
+    var palette: SearchPalette { SearchPalette(appearance: appearance, theme: theme) }
+    var color: Color { palette.accent }
     func executable(_ name: String) -> String { InstalledTool.resolve(name, override: toolPaths[name] ?? "") }
     var workURL: URL {
         if !workspace.isEmpty { return URL(fileURLWithPath:workspace,isDirectory:true) }
@@ -240,6 +253,7 @@ struct QueryContext {
     @Published var settingsSidebarVisible = true
     @Published var settingsSection: PrefSection = CommandLine.arguments.contains("--setup-search") ? .search : .general
     var repairLark: () async -> Bool = { false }
+    var repairAgent: () async -> Bool = { false }
     var dismissForAgent: () -> Void = {}
     private var searchTask: Task<Void,Never>?
     private var webSearchTask: Task<Void,Never>?

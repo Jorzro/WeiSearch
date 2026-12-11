@@ -3,46 +3,41 @@ import PDFKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-private struct MaterialView: NSViewRepresentable {
-    func makeNSView(context:Context) -> NSVisualEffectView {
-        let v=NSVisualEffectView();v.blendingMode = .behindWindow;v.material = .hudWindow;v.state = .active
-        return v
-    }
-    func updateNSView(_ v:NSVisualEffectView,context:Context) {}
-}
-
-struct GlassPanel<Content:View>: View {
+struct GlassPanel<Content: View>: View {
     @ObservedObject var prefs: Preferences
-    @Environment(\.accessibilityReduceTransparency) private var reduce
     let content: Content
-    init(prefs:Preferences,@ViewBuilder content:()->Content){self.prefs=prefs;self.content=content()}
+
+    init(prefs: Preferences, @ViewBuilder content: () -> Content) {
+        self.prefs = prefs
+        self.content = content()
+    }
+
     var body: some View {
-        GeometryReader { geo in
-            let shape=RoundedRectangle(cornerRadius:21,style:.continuous)
-            ZStack {
-                if !reduce { MaterialView().opacity(0.28+prefs.opacity*0.55) }
-                if reduce { Color(red:0.1,green:0.14,blue:0.2) }
-                LinearGradient(colors:[prefs.color.opacity(0.15),Color(red:0.055,green:0.08,blue:0.15).opacity(0.30+prefs.opacity*0.53),Color(red:0.14,green:0.16,blue:0.26).opacity(0.22+prefs.opacity*0.54)],startPoint:.topLeading,endPoint:.bottomTrailing)
-                content
-            }.frame(width:geo.size.width,height:geo.size.height)
+        let palette = prefs.palette
+        let shape = RoundedRectangle(cornerRadius: 21, style: .continuous)
+        content
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background {
+                ThemeSurface(outline: shape, palette: palette, opacity: prefs.opacity)
+            }
             .clipShape(shape)
-            .overlay { shape.strokeBorder(LinearGradient(colors:[.white.opacity(0.9),prefs.color.opacity(0.43),.white.opacity(0.12),Color(red:0.82,green:0.78,blue:1).opacity(0.78)],startPoint:.topLeading,endPoint:.bottomTrailing),lineWidth:1.3).allowsHitTesting(false) }
-            .overlay { shape.strokeBorder(RadialGradient(colors:[.white.opacity(0.86),.clear],center:UnitPoint(x:0.18,y:0),startRadius:1,endRadius:110),lineWidth:1.8).allowsHitTesting(false) }
-        }.preferredColorScheme(.dark).foregroundStyle(.white)
+            .foregroundStyle(palette.ink)
+            .searchAppearance(palette)
     }
 }
 
 struct ToolButton: View {
     let title: String
     let symbol: String
-    var tint: NSColor = .white
+    var tint: NSColor? = nil
     let action: () -> Void
+    @Environment(\.searchPalette) private var palette
     @State private var hovered = false
 
     var body: some View {
-        Control(title:title,symbol:symbol,tint:tint,action:action)
+        Control(title: title, symbol: symbol, tint: tint ?? NSColor(palette.ink), action: action)
             .frame(width:27,height:28)
-            .background(Color.white.opacity(hovered ? 0.16 : 0.065),in:RoundedRectangle(cornerRadius:7))
+            .background(hovered ? palette.hover : palette.control, in: RoundedRectangle(cornerRadius: 7))
             .onHover { hovered = $0 }
             .buttonHint(title)
     }
@@ -82,6 +77,7 @@ private struct IconActionMenu: NSViewRepresentable {
     let title: String
     let symbol: String
     let items: [(String, () -> Void)]
+    @Environment(\.searchPalette) private var palette
 
     final class Coordinator: NSObject {
         var actions: [() -> Void] = []
@@ -111,16 +107,18 @@ private struct IconActionMenu: NSViewRepresentable {
     }
     func updateNSView(_ button:NSPopUpButton,context:Context) {
         context.coordinator.actions = items.map { $0.1 }
+        button.contentTintColor = NSColor(palette.ink)
     }
 }
 
-private struct MainAction: ButtonStyle {
+struct MainAction: ButtonStyle {
     @Environment(\.isEnabled) private var enabled
-    var tone: Color
+    @Environment(\.searchPalette) private var palette
     func makeBody(configuration:Configuration) -> some View {
-        configuration.label.font(.system(size:13,weight:.semibold)).foregroundStyle(Color(red:0.06,green:0.11,blue:0.17))
+        configuration.label.font(.system(size:13,weight:.semibold)).foregroundStyle(palette.actionInk)
             .padding(.horizontal,16).padding(.vertical,8)
-            .background(LinearGradient(colors:[.white,tone],startPoint:.topLeading,endPoint:.bottomTrailing),in:RoundedRectangle(cornerRadius:10))
+            .background(LinearGradient(colors: [palette.actionTop, palette.accent], startPoint: .topLeading, endPoint: .bottomTrailing),in:RoundedRectangle(cornerRadius:10))
+            .contentShape(RoundedRectangle(cornerRadius: 10))
             .opacity(enabled ? (configuration.isPressed ? 0.75 : 1) : 0.48)
     }
 }
@@ -145,7 +143,7 @@ struct ComposerView: View {
                         ("选择图片…", {input.chooseImages()}),
                         ("添加网页摘录…", {addPage=true})
                     ]).frame(width:26,height:28).buttonHint("添加资料")
-                    ToolButton(title:input.isListening ? "结束语音输入" : "语音输入",symbol:input.isListening ? "stop.circle.fill":"mic",tint:input.isListening ? .systemRed:.white){input.toggleVoice()}
+                    ToolButton(title:input.isListening ? "结束语音输入" : "语音输入",symbol:input.isListening ? "stop.circle.fill":"mic",tint: input.isListening ? .systemRed : nil){input.toggleVoice()}
                     Divider().frame(height:17).padding(.horizontal,1)
                     ToolButton(title:"展开半屏",symbol:"arrow.up.left.and.arrow.down.right"){model.showResults()}
                 }
@@ -159,7 +157,7 @@ struct ComposerView: View {
             return !providers.isEmpty
         }
         .popover(isPresented: $addPage) {
-            WebExcerptEditor(input: input) { addPage = false }
+            WebExcerptEditor(input: input) { addPage = false }.searchAppearance(prefs.palette)
         }
         .onAppear {focus=true}
         .onChange(of: focus && !addPage, initial: true) { _, active in input.composerSearchFocused = active }
@@ -169,6 +167,7 @@ struct ComposerView: View {
 }
 
 private struct SearchAttachments: View {
+    @Environment(\.searchPalette) private var palette
     @ObservedObject var input: WidgetInput
     @Binding var editingPage: Bool
 
@@ -183,7 +182,7 @@ private struct SearchAttachments: View {
                                 removeButton("移除图片") { input.removeImage(image) }
                             }
                             .padding(5)
-                            .background(.white.opacity(0.09), in: RoundedRectangle(cornerRadius: 6))
+                            .background(palette.control, in: RoundedRectangle(cornerRadius: 6))
                         }
                         if !input.pageContext.isEmpty {
                             let excerpt = WebExcerpt(input.pageContext)
@@ -196,7 +195,7 @@ private struct SearchAttachments: View {
                                 removeButton("移除网页摘录") { input.pageContext = ""; input.notice = "" }
                             }
                             .padding(5)
-                            .background(.white.opacity(0.09), in: RoundedRectangle(cornerRadius: 6))
+                            .background(palette.control, in: RoundedRectangle(cornerRadius: 6))
                         }
                     }.font(.caption)
                 }.scrollIndicators(.hidden)
@@ -254,6 +253,7 @@ private struct PDFLocation: NSViewRepresentable {
     }
 }
 private struct FileCopyMenu: View {
+    @Environment(\.searchPalette) private var palette
     let copyFile: () -> Void
     let copyPath: () -> Void
     @State private var hovered = false
@@ -264,7 +264,7 @@ private struct FileCopyMenu: View {
             ("复制文件路径",copyPath)
         ])
         .frame(width:28,height:28)
-        .background(.white.opacity(hovered ? 0.17 : 0.07),in:RoundedRectangle(cornerRadius:7))
+        .background(hovered ? palette.hover : palette.control, in: RoundedRectangle(cornerRadius: 7))
         .onHover { hovered = $0 }
         .buttonHint("复制")
     }
@@ -275,7 +275,7 @@ struct TaskReferenceButton: View {
     let included: Bool
     let action: () -> Void
     let enabled: Bool
-    let tint: Color
+    @Environment(\.searchPalette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hovered = false
 
@@ -285,13 +285,15 @@ struct TaskReferenceButton: View {
                   systemImage: included ? (hovered && enabled ? "minus" : "checkmark") : "plus")
                 .frame(minWidth: 76, maxWidth: 76, minHeight: 23)
                 .contentTransition(.opacity)
+                .padding(.horizontal, 4)
+                .background(included ? palette.selected : hovered ? palette.hover : palette.control, in: Capsule())
+                .overlay { Capsule().strokeBorder(included ? palette.accent.opacity(0.30) : palette.border) }
+                .foregroundStyle(included ? palette.accent : palette.ink)
+                .contentShape(Capsule())
         }
-        .buttonStyle(.bordered)
-        .buttonBorderShape(.capsule)
-        .controlSize(.small)
-        .tint(included ? tint : nil)
-        .foregroundStyle(included ? tint : .primary)
+        .buttonStyle(.plain)
         .disabled(!enabled)
+        .opacity(enabled ? 1 : 0.55)
         .onHover { hovered = $0 }
         .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: included)
         .accessibilityLabel((included ? "从任务移除 " : "带入任务 ") + hit.title)
@@ -311,7 +313,8 @@ struct ResultsView: View {
     @State private var hoveredSource: Source?
     @FocusState private var searchFocused: Bool
     @State private var editingPage = false
-    private var secondary: Color { Color.white.opacity(0.76) }
+    private var palette: SearchPalette { prefs.palette }
+    private var secondary: Color { palette.secondary }
     var body:some View {
         GlassPanel(prefs:prefs) {
             VStack(alignment:.leading,spacing:0){
@@ -347,7 +350,9 @@ struct ResultsView: View {
                     .font(.system(size:16)).accessibilityLabel("半屏搜索问题")
                     .focused($searchFocused).onSubmit { model.search() }
                 WebSearchButton(model: model, prefs: prefs)
-            }.padding(9).background(Color.black.opacity(0.25),in:RoundedRectangle(cornerRadius:10))
+            }.padding(9)
+                .background(palette.field, in: RoundedRectangle(cornerRadius: 10))
+                .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(palette.border, lineWidth: 0.8).allowsHitTesting(false) }
                 .padding(.horizontal,25).padding(.top,12)
             SearchAttachments(input: input, editingPage: $editingPage).padding(.horizontal,25)
             if !model.context.question.isEmpty {
@@ -366,7 +371,7 @@ struct ResultsView: View {
                     }
                     if batch.localState != .hidden {
                         if batch.cloudState != .hidden { Divider().padding(.vertical,8).accessibilityHidden(true) }
-                        resultGroup(.local,title:"本地文件",symbol:"folder",tint:Color(red:1,green:0.86,blue:0.64),state:batch.localState,
+                        resultGroup(.local,title:"本地文件",symbol:"folder",tint: prefs.color,state:batch.localState,
                                     hits:batch.hits.filter { !$0.isCloud },notices:batch.notices)
                     }
                     let web = model.webResults
@@ -395,12 +400,12 @@ struct ResultsView: View {
                             .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: model.taskMaterialSelection.count)
                     }
                     Button("去创建任务") { model.prepare() }
-                        .buttonStyle(MainAction(tone: prefs.color)).help("用搜索结果准备任务")
+                        .buttonStyle(MainAction()).help("用搜索结果准备任务")
                 }
             }.padding(.horizontal,25).padding(.vertical,11)
         }
         .popover(isPresented: $editingPage) {
-            WebExcerptEditor(input: input) { editingPage = false }
+            WebExcerptEditor(input: input) { editingPage = false }.searchAppearance(prefs.palette)
         }
         .onChange(of: searchFocused && !editingPage, initial: true) { _, active in input.resultsSearchFocused = active }
         .onDisappear { input.resultsSearchFocused = false }
@@ -440,7 +445,7 @@ struct ResultsView: View {
                         .frame(width:16)
                 }
                 .font(.caption).padding(.horizontal,8).frame(minHeight:32)
-                .background(.white.opacity(hoveredSource == source ? 0.07 : 0),in:RoundedRectangle(cornerRadius:7))
+                .background(hoveredSource == source ? palette.control : .clear, in: RoundedRectangle(cornerRadius: 7))
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -459,7 +464,7 @@ struct ResultsView: View {
                         Spacer()
                         Button(model.recoveringCloud ? "正在恢复…" : issue.action) { model.restoreCloudAccess() }
                             .disabled(model.recoveringCloud)
-                    }.padding(12).background(.black.opacity(0.25),in:RoundedRectangle(cornerRadius:10))
+                    }.padding(12).background(palette.field, in: RoundedRectangle(cornerRadius: 10))
                 }
                 if state == .finished && hits.isEmpty && issue == nil && notices.isEmpty {
                     Text("暂无匹配结果").font(.callout).foregroundStyle(secondary).padding(.vertical,4)
@@ -491,8 +496,7 @@ struct ResultsView: View {
 
     private func taskReferenceButton(_ hit: SearchHit) -> TaskReferenceButton {
         TaskReferenceButton(hit: hit, included: model.hasTaskPick(hit),
-                            action: { model.toggleTaskPick(hit) }, enabled: model.canToggleTaskPick,
-                            tint: prefs.color)
+                            action: { model.toggleTaskPick(hit) }, enabled: model.canToggleTaskPick)
     }
 
     private func fileOrDocumentCard(_ hit: SearchHit, tint: Color) -> some View {
@@ -537,8 +541,8 @@ struct ResultsView: View {
             }
         }
         .padding(12)
-        .background(.black.opacity(0.20), in: RoundedRectangle(cornerRadius: 12))
-        .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(.white.opacity(0.19)).allowsHitTesting(false) }
+        .background(model.hasTaskPick(hit) ? palette.selected : palette.card, in: RoundedRectangle(cornerRadius: 12))
+        .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(palette.border).allowsHitTesting(false) }
         .overlay(alignment: .topTrailing) {
             if isLocalFile {
                 FileCopyMenu(copyFile: { copyLocalFile(hit.url, asPath: false) },
@@ -576,7 +580,7 @@ struct ResultsView: View {
                 if let fileActionFeedback { Text(fileActionFeedback).font(.caption).foregroundStyle(secondary) }
             }.padding(.horizontal,25).padding(.vertical,12)
         } else if let hit=model.source, hit.isCloud {
-            CloudDocumentView(hit:hit).id(hit.id)
+            CloudDocumentView(hit: hit, taskReference: taskReferenceButton(hit)).id(hit.id)
                 .padding(.horizontal,12).padding(.top,8).padding(.bottom,12)
         } else if let hit=model.source {
             VStack(alignment:.leading,spacing:10){
@@ -587,7 +591,7 @@ struct ResultsView: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity).accessibilityLabel(hit.title)
                 } else if hit.url.isFileURL && hit.url.pathExtension.lowercased() == "pdf" && hit.localNeedsPermission != true {PDFLocation(url:hit.url,label:hit.location)}
                 else {ScrollView {Text(hit.snippet.isEmpty ? "打开原件查看完整内容。":hit.snippet).textSelection(.enabled).frame(maxWidth:.infinity,alignment:.leading).padding(13)}
-                    .background(.black.opacity(0.20),in:RoundedRectangle(cornerRadius:12))}
+                    .background(palette.card, in: RoundedRectangle(cornerRadius: 12))}
                 Spacer(minLength:0);Text(hit.url.isFileURL ? hit.url.path : hit.url.absoluteString).font(.caption).foregroundStyle(secondary).textSelection(.enabled)
                 HStack {
                     Button("打开原件"){openOriginal(hit)}.help("打开来源原件")

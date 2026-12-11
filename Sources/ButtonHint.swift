@@ -22,12 +22,9 @@ import SwiftUI
         panel.collectionBehavior = [.transient,.ignoresCycle,.fullScreenAuxiliary]
         let plate = NSView()
         plate.wantsLayer = true
-        plate.layer?.backgroundColor = NSColor(srgbRed:0.12,green:0.14,blue:0.18,alpha:0.98).cgColor
         plate.layer?.cornerRadius = 7
-        plate.layer?.borderColor = NSColor.white.withAlphaComponent(0.22).cgColor
         plate.layer?.borderWidth = 0.75
         caption.font = .systemFont(ofSize:12,weight:.medium)
-        caption.textColor = .white
         plate.addSubview(caption)
         panel.contentView = plate
         mouseMonitor = NSEvent.addLocalMonitorForEvents(matching:[.leftMouseDown,.rightMouseDown,.otherMouseDown,.keyDown]) { event in
@@ -42,7 +39,7 @@ import SwiftUI
         if let host = note.object as? NSWindow, host === anchor?.window { dismiss() }
     }
 
-    func enter(_ view:NSView, title:String) {
+    func enter(_ view: NSView, title: String, palette: SearchPalette) {
         let switching = panel.isVisible
         dismiss()
         anchor = view
@@ -51,6 +48,10 @@ import SwiftUI
                   let screen = host.screen, !view.isHiddenOrHasHiddenAncestor else { return }
             let rect = host.convertToScreen(view.convert(view.bounds,to:nil))
             guard rect.contains(NSEvent.mouseLocation) else { return }
+            self.panel.appearance = palette.appearance.windowAppearance
+            self.panel.contentView?.layer?.backgroundColor = NSColor(palette.surface).cgColor
+            self.panel.contentView?.layer?.borderColor = NSColor(palette.border).cgColor
+            self.caption.textColor = NSColor(palette.ink)
             self.caption.stringValue = title
             let text = self.caption.intrinsicContentSize
             let size = NSSize(width:ceil(text.width)+18,height:ceil(text.height)+9)
@@ -80,9 +81,11 @@ import SwiftUI
 }
 
 private struct HintArea: NSViewRepresentable {
-    let title:String
-    final class Area:NSView {
+    let title: String
+    @Environment(\.searchPalette) private var palette
+    final class Area: NSView {
         var title = ""
+        var palette = SearchPalette(appearance: .dark, theme: .glacier)
         override init(frame:NSRect) {
             super.init(frame:frame)
             addTrackingArea(NSTrackingArea(rect:.zero,options:[.inVisibleRect,.activeAlways,.mouseEnteredAndExited],
@@ -90,7 +93,7 @@ private struct HintArea: NSViewRepresentable {
         }
         required init?(coder:NSCoder) { fatalError() }
         override func hitTest(_ point:NSPoint)->NSView? { nil }
-        override func mouseEntered(with event:NSEvent) { ButtonHint.shared.enter(self,title:title) }
+        override func mouseEntered(with event:NSEvent) { ButtonHint.shared.enter(self, title: title, palette: palette) }
         override func mouseExited(with event:NSEvent) { ButtonHint.shared.leave(self) }
         override func viewWillMove(toWindow window:NSWindow?) {
             if self.window != nil && self.window !== window { ButtonHint.shared.leave(self) }
@@ -98,7 +101,10 @@ private struct HintArea: NSViewRepresentable {
         }
     }
     func makeNSView(context:Context)->Area { Area(frame:.zero) }
-    func updateNSView(_ view:Area,context:Context) { view.title = title }
+    func updateNSView(_ view: Area, context: Context) {
+        view.title = title
+        view.palette = palette
+    }
 }
 
 extension View {

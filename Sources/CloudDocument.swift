@@ -91,23 +91,27 @@ private struct WebSurface: NSViewRepresentable {
 }
 
 struct CloudDocumentView: View {
+    @Environment(\.searchPalette) private var palette
     let hit: SearchHit
+    let taskReference: TaskReferenceButton
     @StateObject private var browser: DocumentBrowser
 
-    init(hit: SearchHit) {
+    init(hit: SearchHit, taskReference: TaskReferenceButton) {
         self.hit = hit
+        self.taskReference = taskReference
         _browser = StateObject(wrappedValue: DocumentBrowser(url:hit.url))
     }
     var body: some View {
         VStack(spacing:0) {
             HStack(spacing:10) {
-                Image(systemName:"doc.text").foregroundStyle(.mint)
+                Image(systemName:"doc.text").foregroundStyle(palette.accent)
                 VStack(alignment:.leading,spacing:2) {
                     Text(hit.title).font(.headline).lineLimit(1)
                     Text(browser.host.isEmpty ? (hit.url.host ?? "") : browser.host)
                         .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                 }
                 Spacer()
+                taskReference
                 if browser.canGoBack {
                     ToolButton(title:"网页后退",symbol:"chevron.backward") { browser.web.goBack() }
                 }
@@ -130,7 +134,7 @@ struct CloudDocumentView: View {
                     }.frame(maxWidth:.infinity,maxHeight:.infinity).background(Color(nsColor:.windowBackgroundColor))
                 }
             }
-        }.background(Color(nsColor:.windowBackgroundColor))
+        }.background(palette.surface)
             .clipShape(RoundedRectangle(cornerRadius:12))
             .onDisappear {browser.closePopups()}
     }

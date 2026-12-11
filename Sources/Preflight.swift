@@ -4,17 +4,27 @@ import SwiftUI
 @MainActor final class Preflight {
     let setup: FirstRunSetup
     private(set) var repairing = false
+    private var configuringAgent = false
 
     init(prefs: Preferences) { setup = FirstRunSetup(prefs:prefs) }
 
-    func completeInitialization() async -> Bool {
-        await setup.scan(verifyLark:false)
-        guard await ensureAgent() else { return false }
-        return await ensureLark(verifyLark:false)
+    func completeInitialization() async {
+        await setup.scan(verifyLark: false)
+        _ = await ensureAgent()
+        guard !Task.isCancelled else { return }
+        _ = await ensureLark(verifyLark: false)
+    }
+
+    func reconnectAgent() async -> Bool {
+        guard !repairing, !configuringAgent else { return false }
+        configuringAgent = true
+        defer { configuringAgent = false }
+        await setup.scan(verifyLark: false)
+        return await ensureAgent()
     }
 
     func reconnectLark() async -> Bool {
-        guard !repairing else { return false }
+        guard !repairing, !configuringAgent else { return false }
         repairing = true
         defer { repairing = false }
         await setup.refreshLark()
@@ -50,8 +60,8 @@ import SwiftUI
             menu.setAccessibilityLabel("选择需要准备的 Agent")
             let needsInstall = available.isEmpty
             let action = needsInstall
-                ? question("安装一个 Agent","未找到可用的 Agent。请选择要安装的工具。WeiSearch 会下载安装并自动校验。",["安装","不安装"],accessory:menu)
-                : question("准备一个 Agent","已检测到本机工具。请选择要登录或配置的 Agent。",["继续","退出"],accessory:menu)
+                ? question("安装一个 Agent","未找到可用的 Agent。请选择要安装的工具。WeiSearch 会下载安装并自动校验。",["安装","稍后设置"],accessory:menu)
+                : question("准备一个 Agent","已检测到本机工具。请选择要登录或配置的 Agent。",["继续","稍后设置"],accessory:menu)
             guard action == 0, ordered.indices.contains(menu.indexOfSelectedItem) else { return false }
             let tool = ordered[menu.indexOfSelectedItem]
             setup.prefs.agent = tool.rawValue
@@ -107,7 +117,7 @@ import SwiftUI
             let pending = setup.needsInstallVerification(tool)
             let title = pending ? "无法运行 \(tool.title)" : "无法安装 \(tool.title)"
             let retry = pending ? "重新校验" : "重试安装"
-            guard question(title, setup.note, [retry, "退出"]) == 0 else {
+            guard question(title, setup.note, [retry, "稍后设置"]) == 0 else {
                 return false
             }
         }
@@ -124,13 +134,13 @@ import SwiftUI
             case .ready:
                 return true
             case .unavailable, nil:
-                guard question("无法校验飞书","请检查网络、飞书 CLI 和组织访问设置。",["重新校验",repairing ? "取消" : "退出"]) == 0 else { return false }
+                guard question("无法校验飞书","请检查网络、飞书 CLI 和组织访问设置。",["重新校验",repairing ? "取消" : "稍后连接"]) == 0 else { return false }
                 await setup.refreshLark(verify: verifyLark)
             default:
-                guard question("授权飞书文档搜索","使用官方授权页确认文档搜索和正文读取权限。",["开始授权",repairing ? "取消" : "退出"]) == 0 else { return false }
+                guard question("授权飞书文档搜索","使用官方授权页确认文档搜索和正文读取权限。",["开始授权",repairing ? "取消" : "稍后连接"]) == 0 else { return false }
                 if await showAuthorization() { return true }
                 if setup.note == "已取消本次连接。" { return false }
-                guard question("飞书授权未完成",setup.note,["重新校验",repairing ? "取消" : "退出"]) == 0 else { return false }
+                guard question("飞书授权未完成",setup.note,["重新校验",repairing ? "取消" : "稍后连接"]) == 0 else { return false }
                 await setup.refreshLark(verify: verifyLark)
             }
         }
