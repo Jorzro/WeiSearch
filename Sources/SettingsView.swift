@@ -37,6 +37,47 @@ private struct SettingsRowStyle: ButtonStyle {
             .onHover { hovered = $0 }
     }
 }
+private struct AgentPicker: NSViewRepresentable {
+    @Binding var selection: String
+
+    final class Coordinator: NSObject {
+        var selection: Binding<String>
+
+        init(selection: Binding<String>) {
+            self.selection = selection
+        }
+
+        @objc func select(_ sender: NSPopUpButton) {
+            if let selected = sender.selectedItem?.representedObject as? String {
+                selection.wrappedValue = selected
+            }
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(selection: $selection) }
+
+    func makeNSView(context: Context) -> NSPopUpButton {
+        let button = NSPopUpButton(frame: .zero, pullsDown: false)
+        button.bezelStyle = .rounded
+        button.target = context.coordinator
+        button.action = #selector(Coordinator.select(_:))
+        button.setAccessibilityLabel("目标 Agent")
+        for tool in SetupTool.agents {
+            button.addItem(withTitle: tool.title)
+            button.lastItem?.representedObject = tool.rawValue
+        }
+        return button
+    }
+
+    func updateNSView(_ button: NSPopUpButton, context: Context) {
+        context.coordinator.selection = $selection
+        if let item = button.itemArray.first(where: { $0.representedObject as? String == selection }),
+           button.selectedItem !== item {
+            button.select(item)
+        }
+    }
+}
+
 struct SettingsView: View {
     @ObservedObject var prefs: Preferences
     @ObservedObject var model: DeskModel
@@ -174,22 +215,7 @@ struct SettingsView: View {
                             note("在搜索框右键地球选择已启用的供应商。")
                         }
                     case .agents:
-                        group("提交任务") {
-                            Picker("目标 Agent",selection:$prefs.agent) {
-                                ForEach(SetupTool.agents) { Text($0.title).tag($0.rawValue) }
-                            }.pickerStyle(.segmented)
-                            TextField("模型（留空沿用 CLI）", text:Binding(get:{prefs.models[prefs.agent] ?? ""},set:{prefs.models[prefs.agent]=$0.trimmingCharacters(in:.whitespacesAndNewlines)}))
-                                .textFieldStyle(.roundedBorder)
-                            HStack(spacing: 8) {
-                                Button("配置 Agent…") { setupConnection(prefs.agent, using: model.repairAgent) }
-                                    .disabled(configuringConnection || model.recoveringCloud)
-                                Button("检查当前 Agent 登录态") { checkAccount(prefs.agent) }.help("检查当前 Agent 登录状态")
-                            }
-                            if let status=accountState[prefs.agent] {note(status)}
-                            LabeledContent("工作目录") { Text(prefs.workURL.path).lineLimit(2).truncationMode(.middle) }
-                            Button("选择工作目录…") { prefs.pickWorkspace() }.help("选择 Agent 工作目录")
-                            note("该目录用于 Agent 新会话。点击「创建并前往」会直接发送本次任务。")
-                        }
+                        group("提交任务") { agentSubmissionSettings }
                         group("命令行工具") {
                             ForEach(SetupTool.agents) { agent in tool(agent.rawValue) }
                         }
@@ -209,6 +235,73 @@ struct SettingsView: View {
             login = SMAppService.mainApp.status == .enabled; permissionTick += 1
         }
     }
+    private var agentSubmissionSettings: some View {
+        let agent = prefs.agent
+        let workPath = prefs.workURL.path
+        let checking = accountState[agent] == "检查中…"
+
+        return VStack(spacing: 8) {
+            agentSettingRow("目标 Agent") {
+                AgentPicker(selection: $prefs.agent).frame(width: 184)
+            }
+
+            Divider()
+
+            agentSettingRow("模型") {
+                TextField("使用 CLI 默认模型", text: Binding(
+                    get: { prefs.models[agent] ?? "" },
+                    set: { prefs.models[agent] = $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                ))
+                .id(agent)
+                .textFieldStyle(.roundedBorder)
+                .accessibilityLabel("模型")
+                .frame(width: 184)
+            }
+
+            Divider()
+
+            agentSettingRow("连接") {
+                HStack(spacing: 8) {
+                    Button("配置…") { setupConnection(agent, using: model.repairAgent) }
+                        .accessibilityLabel("配置 Agent")
+                        .disabled(configuringConnection || model.recoveringCloud)
+                    Button(checking ? "检查中…" : "检查登录") { checkAccount(agent) }
+                        .disabled(checking || configuringConnection)
+                }
+                .controlSize(.small)
+            }
+            if let status = accountState[agent], !checking {
+                note(status).frame(maxWidth: .infinity, alignment: .trailing)
+            }
+
+            Divider()
+
+            agentSettingRow("工作目录") {
+                HStack(spacing: 8) {
+                    Text((workPath as NSString).abbreviatingWithTildeInPath)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(workPath)
+                    Button("选择…") { prefs.pickWorkspace() }
+                        .accessibilityLabel("选择工作目录")
+                        .controlSize(.small)
+                }
+            }
+            note("该目录用于 Agent 新会话。点击「创建并前往」会直接发送本次任务。")
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func agentSettingRow<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
+        HStack(spacing: 12) {
+            Text(title).fixedSize()
+            Spacer(minLength: 0)
+            content()
+        }.frame(minHeight: 28)
+    }
+
     private var appearancePreview: some View {
         HStack(spacing: 12) {
             ThemedOrb(palette: prefs.palette, opacity: prefs.opacity)
