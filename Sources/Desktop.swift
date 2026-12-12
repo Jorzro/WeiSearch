@@ -2,7 +2,6 @@ import AppKit
 import SwiftUI
 import Combine
 import Carbon
-import CoreGraphics
 
 private final class SearchPanel: NSPanel {
     var acceptsKeyboard = true
@@ -135,7 +134,6 @@ private final class Orb: NSView {
     private var item:NSStatusItem!, bag=Set<AnyCancellable>(), shortcut:EventHotKeyRef?
     private var localKeys: Any?
     private var outsideClick: Any?
-    private var windowVisibilityCheck: AnyCancellable?
     private func panel(_ width:CGFloat,_ height:CGFloat,_ resizable:Bool=true, nonactivating:Bool=false)->SearchPanel {
         var style: NSWindow.StyleMask = [.borderless]
         if resizable { style.insert(.resizable) }
@@ -174,10 +172,13 @@ private final class Orb: NSView {
                                 styleMask:[.borderless,.resizable],backing:.buffered,defer:false)
         configureSearchWindow(results)
         results.title = "搜索结果"
-        results.collectionBehavior.formUnion([.primary,.fullScreenNone])
-        // The input palette belongs to the current desktop even when an unrelated app stays active.
+        // Keep both surfaces in the current app set instead of opening a new Stage Manager stage.
+        // Results sit above ordinary floating panels but below system dialogs.
+        results.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1)
+        results.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .canJoinAllApplications]
         composer.isFloatingPanel = true
-        composer.level = .floating
+        composer.level = ball.level
+        composer.canHide = false
         composer.collectionBehavior = ball.collectionBehavior
         composer.minSize=NSSize(width:340,height:44); composer.maxSize=NSSize(width:10000,height:44); results.minSize=NSSize(width:590,height:390)
         composer.didHide = {
@@ -386,26 +387,24 @@ private final class Orb: NSView {
         else { NSApp.keyWindow?.orderOut(nil) }
     }
     private func watchSearchWindows() {
-        guard windowVisibilityCheck == nil else { return }
+        guard outsideClick == nil else { return }
         outsideClick = NSEvent.addGlobalMonitorForEvents(matching:[.leftMouseDown,.rightMouseDown,.otherMouseDown]) { [weak self] _ in
             self?.parkSearchSurface()
         }
-        windowVisibilityCheck = Timer.publish(every: 0.35, on: .main, in: .common)
-            .autoconnect()
-            .sink { [weak self] _ in self?.updateOrbVisibility(parkIfCovered: true) }
     }
     private func stopWatchingSearchWindows() {
         if let outsideClick { NSEvent.removeMonitor(outsideClick); self.outsideClick = nil }
-        windowVisibilityCheck?.cancel()
-        windowVisibilityCheck = nil
     }
     @objc private func activeApplicationChanged(_ notification: Notification) {
-        guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-              app.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return }
+        // Workspace activation notices can arrive after our new window has already taken focus.
+        guard !NSApp.isActive,
+              let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+              app.processIdentifier != ProcessInfo.processInfo.processIdentifier,
+              app.processIdentifier == NSWorkspace.shared.frontmostApplication?.processIdentifier else { return }
         parkSearchSurface()
     }
     @objc private func settingsBecameKey() {
-        if surface == .bar { parkSearchSurface() }
+        if surface != .orb { parkSearchSurface() }
     }
     private func parkSearchSurface() {
         guard ready, surface != .orb, !input.isListening, !model.webProviderMenuOpen,
@@ -422,40 +421,14 @@ private final class Orb: NSView {
         case .detail: return results
         }
     }
-    private enum WindowVisibility { case visible, covered, unavailable }
-    private func visibility(of window: NSWindow) -> WindowVisibility {
-        guard window.isVisible, window.alphaValue > 0 else { return .unavailable }
-        // A covering window does not always trigger an AppKit notification.
-        let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
-        guard let windows = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
-            return window.occlusionState.contains(.visible) ? .visible : .unavailable
-        }
-        guard let index = windows.firstIndex(where: { $0[kCGWindowNumber as String] as? Int == window.windowNumber }),
-              let bounds = windows[index][kCGWindowBounds as String] as? [String: Any],
-              let frame = CGRect(dictionaryRepresentation: bounds as CFDictionary)
-        else { return .unavailable }
-        let covered = windows[..<index].contains { above in
-            guard let owner = above[kCGWindowOwnerPID as String] as? Int32,
-                  owner != ProcessInfo.processInfo.processIdentifier,
-                  let layer = above[kCGWindowLayer as String] as? Int32,
-                  layer >= CGWindowLevelForKey(.normalWindow), layer <= CGWindowLevelForKey(.floatingWindow),
-                  above[kCGWindowAlpha as String] as? Double == 1,
-                  let bounds = above[kCGWindowBounds as String] as? [String: Any],
-                  let cover = CGRect(dictionaryRepresentation: bounds as CFDictionary)
-            else { return false }
-            return cover.contains(frame)
-        }
-        return covered ? .covered : .visible
-    }
-    private func updateOrbVisibility(parkIfCovered: Bool = false) {
+    private func updateOrbVisibility() {
         guard ready else { return }
-        switch activeSearchWindow.map(visibility(of:)) {
-        case .visible?:
+        // A window can be momentarily occluded while macOS is ordering it.
+        // Keep the entry point reachable without dismissing the user's search.
+        if let window = activeSearchWindow, window.isVisible, window.isOnActiveSpace,
+           window.occlusionState.contains(.visible) {
             if ball.isVisible { ball.orderOut(nil) }
-        case .covered?:
-            if parkIfCovered { parkSearchSurface() }
-            revealOrb()
-        case .unavailable?, nil:
+        } else {
             revealOrb()
         }
     }
@@ -474,6 +447,7 @@ private final class Orb: NSView {
         if composer.isVisible { composer.orderOut(nil) }
     }
     private func present(_ w:NSWindow){
+        if NSApp.isHidden { NSApp.unhideWithoutActivation() }
         if w === composer {
             composer.orderFrontRegardless()
             composer.makeKey()
@@ -529,7 +503,7 @@ private final class Orb: NSView {
     }
     private func showResults(){
         guard ready else { return }
-        let screen = composer.screen ?? ball.screen ?? NSScreen.main
+        let screen = (composer.isVisible ? composer.screen : nil) ?? ball.screen ?? NSScreen.main
         if let screen, resultScreen !== screen {
             let f=screen.visibleFrame
             let size=NSSize(width:max(590,f.width*0.66),height:max(390,f.height*0.75))
@@ -537,13 +511,12 @@ private final class Orb: NSView {
             resultScreen = screen
         }
         resumesResults = false
+        // Return the nonactivating panel's borrowed focus before making results key.
+        if composer.isVisible { composer.orderOut(nil) }
         surface = .detail
         fit(results,screen)
         present(results)
-        if composer.isVisible { composer.orderOut(nil) }
         updateOrbVisibility()
-        // The compact panel temporarily borrows the keyboard while another
-        // app is active. Hand it back before requesting foreground activation.
         requestForegroundActivation()
     }
     private func requestForegroundActivation() {
