@@ -167,19 +167,19 @@ private final class Orb: NSView {
         ball.canHide = false
         ball.hidesOnDeactivate = false
         ball.collectionBehavior = [.canJoinAllSpaces,.fullScreenAuxiliary,.canJoinAllApplications]
-        composer=panel(460,44,nonactivating:true)
+        // Only the orb is nonactivating. Text input needs a real key window and an active input method.
+        composer = panel(460,44)
         results = ResultsWindow(contentRect:NSRect(x:0,y:0,width:830,height:600),
                                 styleMask:[.borderless,.resizable],backing:.buffered,defer:false)
         configureSearchWindow(results)
         results.title = "搜索结果"
         // Keep both surfaces in the current app set instead of opening a new Stage Manager stage.
-        // Results sit above ordinary floating panels but below system dialogs.
+        // Leave the input method and system panels above both search windows.
         results.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1)
         results.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .canJoinAllApplications]
         composer.isFloatingPanel = true
-        composer.level = ball.level
-        composer.canHide = false
-        composer.collectionBehavior = ball.collectionBehavior
+        composer.level = results.level
+        composer.collectionBehavior = results.collectionBehavior
         composer.minSize=NSSize(width:340,height:44); composer.maxSize=NSSize(width:10000,height:44); results.minSize=NSSize(width:590,height:390)
         composer.didHide = {
             if self.input.isListening { self.input.toggleVoice() }
@@ -267,6 +267,8 @@ private final class Orb: NSView {
                 orb?.apply(palette: SearchPalette(appearance: appearance, theme: theme), opacity: opacity)
             }.store(in: &bag)
         localKeys = NSEvent.addLocalMonitorForEvents(matching:.keyDown) { event in
+            // Let the input method handle Esc and editing keys while composing a character.
+            if (event.window?.firstResponder as? NSTextInputClient)?.hasMarkedText() == true { return event }
             let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
             if modifiers == .command, event.charactersIgnoringModifiers == "v", self.pasteSearchImage() {
                 return nil
@@ -278,6 +280,10 @@ private final class Orb: NSView {
         }
         NotificationCenter.default.addObserver(self,selector:#selector(settingsBecameKey),name:NSWindow.didBecomeKeyNotification,object:settings)
         for window in [composer!, results!] {
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(searchWindowBecameKey(_:)),
+                name: NSWindow.didBecomeKeyNotification, object: window
+            )
             NotificationCenter.default.addObserver(
                 self, selector: #selector(searchWindowVisibilityChanged),
                 name: NSWindow.didChangeOcclusionStateNotification, object: window
@@ -320,8 +326,9 @@ private final class Orb: NSView {
         guard ready else { pendingSearch = true; return false }
         if surface == .orb, settings.isVisible {
             settings.makeKeyAndOrderFront(nil)
-        } else if surface == .detail, results.isVisible {
-            results.makeKeyAndOrderFront(nil)
+        } else if let window = activeSearchWindow, window.isVisible {
+            window.makeKeyAndOrderFront(nil)
+            focusSearch(in: window)
         } else {
             openSearchSurface()
         }
@@ -441,25 +448,41 @@ private final class Orb: NSView {
     private func showOrb(resumingResults: Bool = false) {
         resumesResults = resumingResults
         surface = .orb
+        input.searchFocus.send(nil)
         stopWatchingSearchWindows()
         updateOrbVisibility()
         if results.isVisible { results.orderOut(nil) }
         if composer.isVisible { composer.orderOut(nil) }
     }
-    private func present(_ w:NSWindow){
+    @objc private func searchWindowBecameKey(_ notification: Notification) {
+        if let window = notification.object as? NSWindow { focusSearch(in: window) }
+    }
+    private func focusSearch(in window: NSWindow) {
+        // A deferred request from the previous surface must never steal the next editor's focus.
+        DispatchQueue.main.async { [weak self, weak window] in
+            guard let self, let window, window === self.activeSearchWindow,
+                  window.isVisible, window.isKeyWindow, NSApp.isActive,
+                  window.attachedSheet == nil, NSApp.modalWindow == nil,
+                  !self.model.webProviderMenuOpen,
+                  (window.firstResponder as? NSTextInputClient)?.hasMarkedText() != true else { return }
+            if window === self.composer {
+                self.input.searchFocus.send(.composer)
+            } else if self.model.stage == .results {
+                self.input.searchFocus.send(.results)
+            }
+        }
+    }
+    private func present(_ window:NSWindow) {
         if NSApp.isHidden { NSApp.unhideWithoutActivation() }
-        if w === composer {
-            composer.orderFrontRegardless()
-            composer.makeKey()
+        let searchWindow = window === composer || window === results
+        if searchWindow { window.orderFrontRegardless() }
+        if !NSApp.isActive { NSApp.activate() }
+        window.makeKeyAndOrderFront(nil)
+        if window === results { window.makeMain() }
+        if searchWindow {
             watchSearchWindows()
-        } else if w === results {
-            w.orderFrontRegardless()
-            w.makeKeyAndOrderFront(nil)
-            w.makeMain()
-            watchSearchWindows()
-        } else {
-            if !NSApp.isActive { NSApp.activate() }
-            w.makeKeyAndOrderFront(nil)
+            focusSearch(in: window)
+            requestForegroundActivation()
         }
     }
     private func pasteSearchImage() -> Bool {
@@ -475,7 +498,6 @@ private final class Orb: NSView {
     @objc private func toggleSettingsSidebar() { model.settingsSidebarVisible.toggle() }
     @objc private func preferences() {
         guard ready else { return }
-        // Release the nonactivating search panel's borrowed keyboard focus first.
         if surface != .orb { showOrb(resumingResults: surface == .detail) }
         if settings.isMiniaturized { settings.deminiaturize(nil) }
         settings.orderFrontRegardless()
@@ -499,7 +521,6 @@ private final class Orb: NSView {
         present(composer)
         if results.isVisible { results.orderOut(nil) }
         updateOrbVisibility()
-        DispatchQueue.main.async {NotificationCenter.default.post(name:Notification.Name("WeiSearchFocus"),object:nil)}
     }
     private func showResults(){
         guard ready else { return }
@@ -511,13 +532,12 @@ private final class Orb: NSView {
             resultScreen = screen
         }
         resumesResults = false
-        // Return the nonactivating panel's borrowed focus before making results key.
-        if composer.isVisible { composer.orderOut(nil) }
         surface = .detail
         fit(results,screen)
+        // Keep a key window during the handoff so macOS doesn't return focus to the previous app.
         present(results)
+        if composer.isVisible { composer.orderOut(nil) }
         updateOrbVisibility()
-        requestForegroundActivation()
     }
     private func requestForegroundActivation() {
         guard !NSApp.isActive else { return }

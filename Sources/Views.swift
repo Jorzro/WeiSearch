@@ -159,10 +159,11 @@ struct ComposerView: View {
         .popover(isPresented: $addPage) {
             WebExcerptEditor(input: input) { addPage = false }.searchAppearance(prefs.palette)
         }
-        .onAppear {focus=true}
+        .onReceive(input.searchFocus) { target in
+            if !addPage { focus = target == .composer }
+        }
         .onChange(of: focus && !addPage, initial: true) { _, active in input.composerSearchFocused = active }
         .onDisappear { input.composerSearchFocused = false }
-        .onReceive(NotificationCenter.default.publisher(for:Notification.Name("WeiSearchFocus"))) {_ in focus=true}
     }
 }
 
@@ -434,6 +435,9 @@ struct ResultsView: View {
         }
         .popover(isPresented: $editingPage) {
             WebExcerptEditor(input: input) { editingPage = false }.searchAppearance(prefs.palette)
+        }
+        .onReceive(input.searchFocus) { target in
+            if !editingPage && !connectingCloud { searchFocused = target == .results }
         }
         .onChange(of: searchFocused && !editingPage, initial: true) { _, active in input.resultsSearchFocused = active }
         .onDisappear {

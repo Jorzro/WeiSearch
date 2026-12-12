@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Vision
 import Speech
 import AVFoundation
@@ -10,6 +11,8 @@ import UniformTypeIdentifiers
     @Published var pageContext = ""
     @Published var notice = ""
     @Published var isListening = false
+    enum SearchField { case composer, results }
+    let searchFocus = PassthroughSubject<SearchField?, Never>()
     var composerSearchFocused = false
     var resultsSearchFocused = false
     @Published private var recognized: [URL: String] = [:]
