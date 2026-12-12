@@ -37,47 +37,6 @@ private struct SettingsRowStyle: ButtonStyle {
             .onHover { hovered = $0 }
     }
 }
-private struct AgentPicker: NSViewRepresentable {
-    @Binding var selection: String
-
-    final class Coordinator: NSObject {
-        var selection: Binding<String>
-
-        init(selection: Binding<String>) {
-            self.selection = selection
-        }
-
-        @objc func select(_ sender: NSPopUpButton) {
-            if let selected = sender.selectedItem?.representedObject as? String {
-                selection.wrappedValue = selected
-            }
-        }
-    }
-
-    func makeCoordinator() -> Coordinator { Coordinator(selection: $selection) }
-
-    func makeNSView(context: Context) -> NSPopUpButton {
-        let button = NSPopUpButton(frame: .zero, pullsDown: false)
-        button.bezelStyle = .rounded
-        button.target = context.coordinator
-        button.action = #selector(Coordinator.select(_:))
-        button.setAccessibilityLabel("目标 Agent")
-        for tool in SetupTool.agents {
-            button.addItem(withTitle: tool.title)
-            button.lastItem?.representedObject = tool.rawValue
-        }
-        return button
-    }
-
-    func updateNSView(_ button: NSPopUpButton, context: Context) {
-        context.coordinator.selection = $selection
-        if let item = button.itemArray.first(where: { $0.representedObject as? String == selection }),
-           button.selectedItem !== item {
-            button.select(item)
-        }
-    }
-}
-
 struct SettingsView: View {
     @ObservedObject var prefs: Preferences
     @ObservedObject var model: DeskModel
@@ -86,10 +45,9 @@ struct SettingsView: View {
     @State private var loginNotice = ""
     @State private var permissionTick = 0
     @State private var confirmingFolderReset = false
+    @StateObject private var larkFlow = LarkFlow()
     @State private var checked: [String:String] = [:]
-    @State private var accountState: [String:String] = [:]
     @State private var currentChecks: Set<String> = []
-    @State private var configuringConnection = false
     var body: some View {
         HSplitView {
             if model.settingsSidebarVisible {
@@ -171,6 +129,9 @@ struct SettingsView: View {
                             }
                         }
                     case .search:
+                        group("飞书云文档") {
+                            LarkConnectionView(setup:model.larkSetup,prefs:prefs,flow:larkFlow)
+                        }
                         group("本机全局搜索") {
                             note("默认搜索 Spotlight 索引和可读取的本机文件。补充目录授权后，重启 WeiSearch 仍可使用。")
                             ForEach(prefs.folders,id:\.self) { path in
@@ -193,17 +154,6 @@ struct SettingsView: View {
                                 Text("WeiSearch 会清除保存的补充目录授权，恢复默认搜索范围。你可以随时重新授权。")
                             }
                         }
-                        group("飞书云文档") {
-                            Toggle("同时搜索当前飞书账号的云文档",isOn:$prefs.cloud)
-                            tool("lark-cli")
-                            HStack(spacing: 8) {
-                                Button("连接飞书…") { setupConnection("lark-cli", using: model.repairLark) }
-                                    .disabled(configuringConnection || model.recoveringCloud)
-                                Button("检查账号与搜索权限") { checkAccount("lark-cli") }.help("检查飞书账号与搜索权限")
-                            }
-                            if let status=accountState["lark-cli"] {note(status)}
-                            note("使用本机飞书 CLI 的用户身份；实际可搜索、可打开的文档取决于该账号权限。")
-                        }
                     case .webSearch:
                         group("网页搜索") {
                             WebSearchSettingsHeader()
@@ -215,9 +165,14 @@ struct SettingsView: View {
                             note("在搜索框右键地球选择已启用的供应商。")
                         }
                     case .agents:
-                        group("提交任务") { agentSubmissionSettings }
-                        group("命令行工具") {
-                            ForEach(SetupTool.agents) { agent in tool(agent.rawValue) }
+                        group("选择 Agent") {
+                            AgentConnectionView(setup:model.agentSetup,prefs:prefs)
+                        }
+                        DisclosureGroup("高级设置") {
+                            if prefs.hasSelectedAgent { group("提交任务") { agentSubmissionSettings } }
+                            group("命令行工具") {
+                                ForEach(SetupTool.agents) { agent in tool(agent.rawValue) }
+                            }
                         }
                     case .privacy:
                         group("系统权限") {
@@ -238,15 +193,7 @@ struct SettingsView: View {
     private var agentSubmissionSettings: some View {
         let agent = prefs.agent
         let workPath = prefs.workURL.path
-        let checking = accountState[agent] == "检查中…"
-
         return VStack(spacing: 8) {
-            agentSettingRow("目标 Agent") {
-                AgentPicker(selection: $prefs.agent).frame(width: 184)
-            }
-
-            Divider()
-
             agentSettingRow("模型") {
                 TextField("使用 CLI 默认模型", text: Binding(
                     get: { prefs.models[agent] ?? "" },
@@ -256,22 +203,6 @@ struct SettingsView: View {
                 .textFieldStyle(.roundedBorder)
                 .accessibilityLabel("模型")
                 .frame(width: 184)
-            }
-
-            Divider()
-
-            agentSettingRow("连接") {
-                HStack(spacing: 8) {
-                    Button("配置…") { setupConnection(agent, using: model.repairAgent) }
-                        .accessibilityLabel("配置 Agent")
-                        .disabled(configuringConnection || model.recoveringCloud)
-                    Button(checking ? "检查中…" : "检查登录") { checkAccount(agent) }
-                        .disabled(checking || configuringConnection)
-                }
-                .controlSize(.small)
-            }
-            if let status = accountState[agent], !checking {
-                note(status).frame(maxWidth: .infinity, alignment: .trailing)
             }
 
             Divider()
@@ -371,21 +302,6 @@ struct SettingsView: View {
                 ? String((result?.output ?? "").prefix(160)).trimmingCharacters(in:.whitespacesAndNewlines)
                 : "CLI 无法运行"
         }
-    }
-    private func setupConnection(_ name: String, using setup: @escaping () async -> Bool) {
-        configuringConnection = true
-        Task {
-            defer { configuringConnection = false }
-            let connected = await setup()
-            let target = name == "lark-cli" ? name : prefs.agent
-            accountState[target] = connected ? "已连接" : "尚未完成配置"
-        }
-    }
-
-    private func checkAccount(_ name:String) {
-        let path=prefs.executable(name)
-        accountState[name]="检查中…"
-        Task { accountState[name]=await ConnectionCheck.account(name:name,path:path,profile:prefs.larkProfile) }
     }
     private func setLogin(_ enable:Bool) {
         do {

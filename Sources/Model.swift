@@ -113,6 +113,7 @@ enum OrbSize {
     @Published var workspace: String { didSet { d.set(workspace,forKey:"workspace") } }
     @Published var models: [String:String] { didSet { d.set(models,forKey:"agentModels") } }
     @Published var toolPaths: [String:String] { didSet { d.set(toolPaths,forKey:"toolPaths") } }
+    var hasSelectedAgent: Bool { d.string(forKey:"agent") != nil }
     var initializationCompleted: Bool { didSet { d.set(initializationCompleted,forKey:"initializationCompleted") } }
     @Published var confirmedAgentPaths: [String:String] { didSet { d.set(confirmedAgentPaths,forKey:"confirmedAgentPaths") } }
     @Published var larkProfile: String { didSet { d.set(larkProfile,forKey:"larkProfile") } }
@@ -141,7 +142,7 @@ enum OrbSize {
         opacity = savedOpacity.isFinite
             ? min(max(savedOpacity, Self.opacityRange.lowerBound), Self.opacityRange.upperBound)
             : 0.68
-        cloud = defaults.object(forKey:"cloud") as? Bool ?? true
+        cloud = defaults.object(forKey:"cloud") as? Bool ?? initializationCompleted
         folders = defaults.stringArray(forKey:"folders") ?? []
         folderBookmarks = defaults.dictionary(forKey:"folderBookmarks") as? [String:Data] ?? [:]
         agent = defaults.string(forKey:"agent") ?? "codex"
@@ -252,8 +253,42 @@ struct QueryContext {
     var showWebSettings: () -> Void = {}
     @Published var settingsSidebarVisible = true
     @Published var settingsSection: PrefSection = CommandLine.arguments.contains("--setup-search") ? .search : .general
-    var repairLark: () async -> Bool = { false }
-    var repairAgent: () async -> Bool = { false }
+    lazy var larkSetup = FirstRunSetup(prefs:prefs)
+    lazy var agentSetup = FirstRunSetup(prefs:prefs)
+    private var extraCloudTask: Task<Void,Never>?
+    private var extraCloud: SearchBatch?
+    private(set) var submittedCloudQuery = ""
+    private(set) var cloudRequestId = UUID()
+    private func merge(_ initial: SearchBatch) -> SearchBatch {
+        guard let supplement = extraCloud else { return initial }
+        var merged = initial
+        merged.hits = supplement.hits + Array(initial.hits.filter { !$0.isCloud }.prefix(max(0,60-supplement.hits.count)))
+        merged.cloudIssue = supplement.cloudIssue
+        merged.cloudState = supplement.cloudState
+        merged.cloudNotices = supplement.cloudNotices
+        return merged
+    }
+    func supplementCloud(_ id: UUID) {
+        guard id == cloudRequestId, !submittedCloudQuery.isEmpty, stage == .results, !recoveringCloud else { return }
+        let exe = prefs.executable("lark-cli"), profile = prefs.larkProfile, term = submittedCloudQuery
+        recoveringCloud = true
+        extraCloud = SearchBatch(hits:[],notices:[],cloudState:.searching)
+        searchBatch = merge(searchBatch)
+        extraCloudTask = Task {
+            let worker = Task.detached { SearchCloud.find(SearchQuery(term),exe,profile:profile) }
+            let result = await withTaskCancellationHandler(operation: { await worker.value },
+                                                           onCancel: { worker.cancel() })
+            guard !Task.isCancelled, id == cloudRequestId else { return }
+            var cloud = result
+            cloud.cloudState = .finished
+            cloud.cloudNotices = result.notices
+            extraCloud = cloud
+            searchBatch = merge(searchBatch)
+            recoveringCloud = false
+            extraCloudTask = nil
+        }
+    }
+
     var dismissForAgent: () -> Void = {}
     private var searchTask: Task<Void,Never>?
     private var webSearchTask: Task<Void,Never>?
@@ -287,16 +322,26 @@ struct QueryContext {
             return
         }
         searchTask?.cancel()
+        extraCloudTask?.cancel(); extraCloudTask = nil; extraCloud = nil; recoveringCloud = false
+        cloudRequestId = UUID()
+        submittedCloudQuery = String(SearchQuery(lookup,context:typed.isEmpty ? [] : attachments).cloudKeyword.prefix(30))
         let id = UUID(); generation = id
+        if context.page != web { taskMaterialSelection.remove(.page) }
         context = QueryContext(question:question,images:input.images,page:web,searchTopic:typed)
         let shouldSearch = !lookup.isEmpty
         searchBatch = SearchBatch(hits:[],notices:[],cloudState:prefs.cloud && shouldSearch ? .searching : .hidden,
                                   localState:shouldSearch ? .searching : .hidden)
         searchTask = nil
         stage = .results; source = nil
-        if !canEditTask { taskPicks.removeAll() }
-        taskMaterialSelection = Set(taskPicks.map(TaskMaterial.id(for:)))
-        startTaskDraft()
+        if !canEditTask {
+            taskPicks.removeAll()
+            taskMaterialSelection.removeAll()
+            startTaskDraft()
+        } else {
+            if !sendStatus.isEmpty { sendStatus = "" }
+            let allowed = Set(taskMaterials.map(\.id))
+            taskMaterialSelection.formIntersection(allowed)
+        }
         let roots = prefs.folders.map { URL(fileURLWithPath:$0,isDirectory:true) }
         let bookmarks = prefs.folderBookmarks
         let cloud = prefs.cloud, exe = prefs.executable("lark-cli"), profile = prefs.larkProfile
@@ -315,11 +360,11 @@ struct QueryContext {
             }) { partial in
                 await MainActor.run {
                     guard self.generation == id, partial.revision > self.searchBatch.revision else { return }
-                    self.searchBatch = partial
+                    self.searchBatch = self.merge(partial)
                 }
             }
             guard !Task.isCancelled, generation == id, batch.revision >= searchBatch.revision else { return }
-            searchBatch = batch
+            searchBatch = merge(batch)
             searchTask = nil
         }
     }
@@ -422,15 +467,6 @@ struct QueryContext {
             webSearchTask = nil
         }
     }
-    func restoreCloudAccess() {
-        guard !recoveringCloud else { return }
-        recoveringCloud = true
-        let searchID = generation
-        Task {
-            defer { recoveringCloud = false }
-            if await repairLark(), generation == searchID, stage == .results { search(submitWeb: false) }
-        }
-    }
     func grantAccess(to hit:SearchHit) {
         if prefs.pickFolders(startingAt:hit.url.deletingLastPathComponent()) { search(submitWeb: false) }
     }
@@ -490,6 +526,8 @@ struct QueryContext {
         stopFileAndCloudSearch()
     }
     private func stopFileAndCloudSearch() {
+        cloudRequestId = UUID()
+        extraCloudTask?.cancel(); extraCloudTask = nil; recoveringCloud = false
         generation = UUID()
         searchTask?.cancel()
         searchTask = nil
@@ -519,11 +557,11 @@ struct QueryContext {
 
     func taskPrompt(for materials: [TaskMaterial]) -> String {
         let requirement = taskText.trimmingCharacters(in: .whitespacesAndNewlines)
-        return TaskMaterial.prompt(requirement: requirement, materials: materials, topic: context.searchTopic)
+        return TaskMaterial.prompt(requirement: requirement, materials: materials)
     }
 
     func submit() {
-        guard stage == .prepare, canEditTask else { return }
+        guard stage == .prepare, canEditTask, prefs.hasSelectedAgent else { return }
         let req = taskText.trimmingCharacters(in:.whitespacesAndNewlines)
         guard !req.isEmpty else { return }
         let agent = frozenAgent ?? prefs.agent

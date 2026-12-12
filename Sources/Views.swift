@@ -135,7 +135,7 @@ struct ComposerView: View {
             VStack(alignment:.leading,spacing:6) {
                 HStack(spacing:5) {
                     Image(systemName:"magnifyingglass").foregroundStyle(prefs.color).padding(.trailing,2)
-                    TextField("搜索飞书与本地资料",text:$input.query).textFieldStyle(.plain)
+                    TextField(prefs.cloud ? "搜索飞书与本地资料" : "搜索这台 Mac 上的文件",text:$input.query).textFieldStyle(.plain)
                         .font(.system(size:15,weight:.medium)).focused($focus).onSubmit { model.search() }
                         .accessibilityLabel("搜索问题").frame(minWidth:64,maxWidth:.infinity)
                     WebSearchButton(model: model, prefs: prefs)
@@ -313,6 +313,9 @@ struct ResultsView: View {
     @State private var hoveredSource: Source?
     @FocusState private var searchFocused: Bool
     @State private var editingPage = false
+    @State private var connectingCloud = false
+    @StateObject private var cloudFlow = LarkFlow()
+    @State private var requestID = UUID()
     private var palette: SearchPalette { prefs.palette }
     private var secondary: Color { palette.secondary }
     var body:some View {
@@ -325,7 +328,7 @@ struct ResultsView: View {
                         Button {model.back()} label:{Label(model.backTitle,systemImage:"chevron.left").padding(.horizontal,5).frame(minHeight:28).contentShape(Rectangle())}.buttonStyle(.plain).help("返回"+model.backTitle)
                     }
                     Spacer()
-                    if model.stage == .source, let hit = model.source {
+                    if model.stage == .source, let hit = model.source, !hit.isCloud {
                         taskReferenceButton(hit)
                     }
                     if model.stage == .results && !model.context.images.isEmpty {
@@ -346,7 +349,7 @@ struct ResultsView: View {
         VStack(alignment:.leading,spacing:0) {
             HStack(spacing:9) {
                 Image(systemName:"magnifyingglass").foregroundStyle(prefs.color)
-                TextField("搜索飞书与本地资料",text:$input.query).textFieldStyle(.plain)
+                TextField(prefs.cloud ? "搜索飞书与本地资料" : "搜索这台 Mac 上的文件",text:$input.query).textFieldStyle(.plain)
                     .font(.system(size:16)).accessibilityLabel("半屏搜索问题")
                     .focused($searchFocused).onSubmit { model.search() }
                 WebSearchButton(model: model, prefs: prefs)
@@ -355,9 +358,9 @@ struct ResultsView: View {
                 .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(palette.border, lineWidth: 0.8).allowsHitTesting(false) }
                 .padding(.horizontal,25).padding(.top,12)
             SearchAttachments(input: input, editingPage: $editingPage).padding(.horizontal,25)
-            if !model.context.question.isEmpty {
+            if model.searching || (!model.context.question.isEmpty && model.context.question != input.query.trimmingCharacters(in:.whitespacesAndNewlines)) {
                 HStack(alignment:.firstTextBaseline,spacing:12) {
-                    Text(model.context.question).font(.system(size:26,weight:.semibold)).lineLimit(2)
+                    if !model.context.question.isEmpty && model.context.question != input.query.trimmingCharacters(in:.whitespacesAndNewlines) { Text("当前结果来自“" + model.context.question + "”").font(.callout).lineLimit(1) }
                     Spacer()
                     if model.searching { Button("停止搜索") { model.stopSearch() } }
                 }.padding(.horizontal,25).padding(.top,13)
@@ -387,7 +390,15 @@ struct ResultsView: View {
             }
             Divider()
             HStack {
-                Button("修改搜索"){model.showComposer()}.buttonStyle(.plain).help("修改搜索条件")
+                if model.searchBatch.cloudState == .hidden && !model.submittedCloudQuery.isEmpty {
+                    Button("也在飞书搜“" + model.submittedCloudQuery + "”") {
+                        requestID = model.cloudRequestId
+                        connectingCloud = true
+                    }.buttonStyle(.link).lineLimit(1).truncationMode(.middle)
+                        .help("连接飞书，仅补搜已提交的关键词")
+                } else {
+                    Button("修改搜索"){model.showComposer()}.buttonStyle(.plain).help("修改搜索条件")
+                }
                 Spacer()
                 if let fileActionFeedback {
                     Text(fileActionFeedback).font(.callout).foregroundStyle(secondary)
@@ -404,11 +415,31 @@ struct ResultsView: View {
                 }
             }.padding(.horizontal,25).padding(.vertical,11)
         }
+        .sheet(isPresented:$connectingCloud,onDismiss:{ cloudFlow.cancel(model.larkSetup) }) {
+            VStack(alignment:.leading,spacing:15) {
+                Text("在飞书搜索“" + model.submittedCloudQuery + "”").font(.title3.bold()).lineLimit(2)
+                LarkConnectionView(setup:model.larkSetup,prefs:prefs,flow:cloudFlow) {
+                    connectingCloud = false
+                    model.supplementCloud(requestID)
+                }
+                Divider()
+                HStack {
+                    Spacer()
+                    Button("返回结果") {
+                        cloudFlow.cancel(model.larkSetup)
+                        connectingCloud = false
+                    }.keyboardShortcut(.cancelAction)
+                }
+            }.padding(22).frame(width:480).searchAppearance(prefs.palette)
+        }
         .popover(isPresented: $editingPage) {
             WebExcerptEditor(input: input) { editingPage = false }.searchAppearance(prefs.palette)
         }
         .onChange(of: searchFocused && !editingPage, initial: true) { _, active in input.resultsSearchFocused = active }
-        .onDisappear { input.resultsSearchFocused = false }
+        .onDisappear {
+            input.resultsSearchFocused = false
+            if connectingCloud { cloudFlow.cancel(model.larkSetup); connectingCloud = false }
+        }
         .task(id:fileActionFeedback) {
             guard fileActionFeedback != nil else { return }
             do {
@@ -462,7 +493,7 @@ struct ResultsView: View {
                     HStack(spacing:12) {
                         Text(issue.message)
                         Spacer()
-                        Button(model.recoveringCloud ? "正在恢复…" : issue.action) { model.restoreCloudAccess() }
+                        Button(model.recoveringCloud ? "正在恢复…" : issue.action) { requestID = model.cloudRequestId; connectingCloud = true }
                             .disabled(model.recoveringCloud)
                     }.padding(12).background(palette.field, in: RoundedRectangle(cornerRadius: 10))
                 }

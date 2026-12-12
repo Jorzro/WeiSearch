@@ -130,7 +130,15 @@ enum LarkConnection {
     static func arguments(_ args:[String], profile:String) -> [String] {
         profile.isEmpty ? args : ["--profile",profile] + args
     }
-    static func status(_ path:String, profile:String, verify:Bool = true) async -> State {
+    static func completedUser(_ result:SetupCLI.Result) -> String? {
+        guard result.status == 0, let payload = result.object,
+              payload["event"] as? String == "authorization_complete",
+              payload["error"] == nil, payload["ok"] as? Bool != false,
+              let user = payload["user_open_id"] as? String,
+              !user.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else { return nil }
+        return user
+    }
+    static func status(_ path:String, profile:String, verify:Bool = true, expectedUser:String? = nil, identity: (@MainActor (String) -> Void)? = nil) async -> State {
         let flags = ["auth","status","--json"] + (verify ? ["--verify"] : [])
         guard let result = try? await SetupCLI.run(path,arguments(flags,profile:profile)),
               let object = result.object else { return .unavailable }
@@ -142,8 +150,10 @@ enum LarkConnection {
         guard result.status == 0 else { return .unavailable }
         let identities = object["identities"] as? [String:Any]
         guard let user = identities?["user"] as? [String:Any], user["available"] as? Bool == true else { return .login }
+        if let expectedUser, user["openId"] as? String != expectedUser { return .unavailable }
         if let token = user["tokenStatus"] as? String, ["expired","invalid","revoked"].contains(token) { return .login }
         if verify, object["verified"] as? Bool != true { return .unavailable }
+        if let identity { await identity(user["userName"] as? String ?? "") }
         let scope = user["scope"]
         let granted = Set(scope as? [String] ?? (scope as? String ?? "").components(separatedBy:CharacterSet(charactersIn:" ,\n\t")))
         let missing = scopes.filter { !granted.contains($0) }
@@ -174,6 +184,16 @@ enum LarkConnection {
     @Published private(set) var link: String?
     @Published private(set) var qr: NSImage?
     @Published private(set) var note = ""
+    enum LarkStep { case checking, application, documents }
+    @Published private(set) var larkStep = LarkStep.checking
+    @Published private(set) var larkExpiry: Date?
+    @Published private(set) var larkProfiles = [String]()
+    @Published private(set) var accountLabel = ""
+    static var workBuddyDesktopOnly: Bool {
+        ["/Applications", FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications").path].contains {
+            FileManager.default.fileExists(atPath: $0 + "/WorkBuddy.app")
+        }
+    }
     let prefs: Preferences
     private var connection: Task<Void?,Never>?
     private var pendingInstallVerification = Set<SetupTool>()
@@ -184,6 +204,28 @@ enum LarkConnection {
         guard FileManager.default.isExecutableFile(atPath:path) else { return ToolState(path:"") }
         guard let version = try? await SetupCLI.run(path,["--version"],seconds:versionTimeout,mergeErrors:true), version.status == 0,
               !version.output.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else { return ToolState(path:path) }
+        if tool == .lark {
+            let requirements = [
+                (["auth","status","--help"], ["--json","--verify"]),
+                (["auth","login","--help"], ["--json","--scope","--no-wait","--device-code"]),
+                (["config","init","--help"], ["--new","--name"])
+            ]
+            for (args, flags) in requirements {
+                guard let help = try? await SetupCLI.run(path,args,seconds:6,mergeErrors:true), help.status == 0,
+                      flags.allSatisfy({help.output.contains($0)}) else { return ToolState(path:path) }
+            }
+        }
+        if tool == .codebuddy {
+            guard let help = try? await SetupCLI.run(path, ["--help"], seconds: 12, mergeErrors:true),
+                  help.status == 0, help.output.contains("--resume"), help.output.contains("stream-json") else { return ToolState(path:path) }
+        }
+        if tool == .opencode, version.output.range(of: #"(?<![0-9.])([2-9]|[1-9][0-9]+)\.\d+\."#,options:.regularExpression) != nil {
+            guard let result = try? await SetupCLI.run(path, ["auth","list","--format","json","--standalone"], seconds: 10), result.status == 0,
+                  let connections = try? JSONSerialization.jsonObject(with:Data(result.output.utf8)) as? [Any] else {
+                return ToolState(path:path,runnable:true)
+            }
+            return ToolState(path:path,runnable:true,login:!connections.isEmpty)
+        }
         return ToolState(path:path,runnable:true,login:await loginState(tool, path: path))
     }
 
@@ -221,7 +263,7 @@ enum LarkConnection {
 
     func refreshAgentLogin(_ tool: SetupTool) async {
         guard var state = tools[tool], state.runnable else { return }
-        state.login = await Self.loginState(tool, path: state.path)
+        state = await Self.probe(tool, path: state.path)
         tools[tool] = state
     }
 
@@ -229,7 +271,14 @@ enum LarkConnection {
         let paths = toolCandidates(.lark)
         let state = await Self.firstRunnable(.lark, paths: paths)
         remember(state, for: .lark, preferredPath: paths.first)
-        lark = state.runnable ? await LarkConnection.status(state.path, profile: prefs.larkProfile, verify: verify) : nil
+        accountLabel = ""
+        larkProfiles = []
+        guard state.runnable else { lark = nil; return }
+        if let profiles = try? await SetupCLI.run(state.path, ["profile","list"], seconds: 6),
+           let entries = try? JSONSerialization.jsonObject(with:Data(profiles.output.utf8)) as? [[String:Any]] {
+            larkProfiles = entries.compactMap { $0["name"] as? String }.filter { !$0.isEmpty }
+        }
+        lark = await LarkConnection.status(state.path, profile:prefs.larkProfile, verify:verify) { [weak self] in self?.accountLabel = $0 }
     }
 
     private func toolCandidates(_ tool: SetupTool) -> [String] {
@@ -247,10 +296,10 @@ enum LarkConnection {
         if let login = state.login { return login }
         return [.opencode,.codebuddy].contains(tool) && prefs.confirmedAgentPaths[tool.rawValue] == state.path
     }
-    func scan(verifyLark:Bool = true) async {
+    func scan(verifyLark:Bool = true, agentsOnly:Bool = false) async {
         guard !connecting, !scanning else { return }
         scanning = true
-        let candidates = SetupTool.allCases.map { ($0,toolCandidates($0)) }
+        let candidates = (agentsOnly ? SetupTool.agents : SetupTool.allCases).map { ($0,toolCandidates($0)) }
         let profile = prefs.larkProfile
         let detected = await withTaskGroup(of:(SetupTool,ToolState).self,returning:[SetupTool:ToolState].self) { group in
             for (tool,paths) in candidates { group.addTask { (tool,await Self.firstRunnable(tool,paths:paths)) } }
@@ -261,6 +310,7 @@ enum LarkConnection {
         for (tool, paths) in candidates {
             if let state = detected[tool] { remember(state, for: tool, preferredPath: paths.first) }
         }
+        if agentsOnly { scanning = false; return }
         if let cli = detected[.lark], cli.runnable {
             lark = await LarkConnection.status(cli.path,profile:profile,verify:verifyLark)
         } else { lark = nil }
@@ -329,7 +379,7 @@ enum LarkConnection {
         } catch { note = "无法打开 \(tool.title) 的登录入口。"; return false }
     }
     private func showCode(_ url:String,path:String,instruction:String) async {
-        guard link != url else { return }
+        guard !Task.isCancelled, link != url else { return }
         link = url
         note = instruction
         qr = nil
@@ -337,69 +387,107 @@ enum LarkConnection {
         do {
             try FileManager.default.createDirectory(at:temporary,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
             defer { try? FileManager.default.removeItem(at:temporary) }
-            let result = try await SetupCLI.run(path,["auth","qrcode",url,"--output","authorization.png"],directory:temporary)
+            let result = try await SetupCLI.run(path,["auth","qrcode",url,"--size","480","--output","authorization.png"],directory:temporary)
             if result.status == 0, link == url, !Task.isCancelled {
-                qr = NSImage(contentsOf:temporary.appendingPathComponent("authorization.png"))
+                qr = (try? Data(contentsOf:temporary.appendingPathComponent("authorization.png"))).flatMap(NSImage.init(data:))
             }
         } catch { /* The authorization link remains available. */ }
+        if !Task.isCancelled, link == url, qr == nil {
+            note = "无法生成二维码。请打开下面的飞书官方页面，完成后回到这里。"
+        }
     }
-    func connect() async -> Bool {
+    func connect(createApp: Bool = false, reauthorize: Bool = false) async -> Bool {
         guard !scanning, !connecting, let tool = tools[.lark], tool.runnable else { return false }
         connecting = true
+        larkStep = .checking
+        larkExpiry = nil
         note = "正在获取飞书授权链接…"
-        let task = Task { [weak self] in await self?.connectLark(tool.path) }
+        let task = Task { [weak self] in await self?.connectLark(tool.path, createApp:createApp, reauthorize:reauthorize) }
         connection = task
         await task.value
-        return lark == .ready
+        return task.isCancelled == false && lark == .ready && authorizationSucceeded
     }
     func cancel() {
         connection?.cancel()
         link = nil
         qr = nil
     }
-    private func connectLark(_ path:String) async {
-        defer { connecting = false; link = nil; qr = nil; connection = nil }
+    private var authorizationSucceeded = false
+    private func connectLark(_ path:String, createApp:Bool, reauthorize:Bool) async {
+        authorizationSucceeded = false
+        defer { connecting = false; link = nil; qr = nil; connection = nil; larkExpiry = nil }
         do {
             var state = await LarkConnection.status(path,profile:prefs.larkProfile)
             try Task.checkCancellation()
             if state == .unconfigured {
+                guard createApp, larkProfiles.isEmpty, prefs.larkProfile.isEmpty else {
+                    lark = state
+                    note = "请先确认飞书应用配置。"
+                    return
+                }
+                larkStep = .application
+                note = "正在获取飞书应用配置二维码…"
+
                 let result = try await SetupCLI.run(path,["config","init","--new","--name",LarkConnection.defaultProfile],seconds:300,mergeErrors:true) { [weak self] text in
                     if let url = LarkConnection.verificationURL(in:text) {
                         await self?.showCode(url,path:path,instruction:"使用飞书扫码或打开链接，完成应用配置。")
                     }
                 }
+                try Task.checkCancellation()
                 guard result.status == 0 else {
                     note = "飞书应用配置未完成。请检查扫码是否过期、网络或组织审批状态。"
                     return
                 }
                 prefs.larkProfile = LarkConnection.defaultProfile
+                if !larkProfiles.contains(LarkConnection.defaultProfile) { larkProfiles.append(LarkConnection.defaultProfile) }
                 link = nil
                 qr = nil
-                note = "已配置飞书应用，正在获取文档授权…"
+                larkStep = .documents
+                note = "应用已创建，正在获取新的文档授权码…"
                 state = await LarkConnection.status(path,profile:prefs.larkProfile)
             }
-            if state == .ready { lark = .ready; note = "飞书已连接。"; return }
+            try Task.checkCancellation()
+            lark = state
+            if state == .ready && !reauthorize { authorizationSucceeded = true; note = "飞书已连接。"; return }
+            if state == .unconfigured { note = "未找到完成配置的飞书应用，请重新检测。"; return }
             if state == .unavailable {
                 note = "暂时无法验证飞书账号。请检查网络、CLI 版本或组织访问设置。"
                 return
             }
+            larkStep = .documents
+            note = "应用已配置，正在获取文档授权码…"
             let missing: [String]
             if case let .missing(scopes) = state { missing = scopes } else { missing = LarkConnection.scopes }
             let profile = prefs.larkProfile
             let begin = try await SetupCLI.run(path,LarkConnection.arguments(["auth","login","--scope",missing.joined(separator:","),"--no-wait","--json"],profile:profile))
             guard begin.status == 0, let object = begin.object,
-                  let value = object["verification_url"] as? String, let url = LarkConnection.verificationURL(in:value),
+                  let value = (object["verification_url"] ?? object["verification_uri_complete"]) as? String, let url = LarkConnection.verificationURL(in:value),
                   let code = object["device_code"] as? String, !code.isEmpty else {
-                note = "飞书未返回授权链接。请检查组织审批或升级飞书 CLI 后重试。"
+                let diagnostic = (begin.output + begin.diagnostics).lowercased()
+                if diagnostic.contains("secret") && (diagnostic.contains("missing") || diagnostic.contains("not found")) {
+                    note = "这台 Mac 缺少飞书应用凭据。请在本机重新配置飞书应用或联系管理员，然后重新检测。"
+                } else {
+                    note = "飞书未返回授权链接。请检查应用配置、网络或组织审批，再重新检测。"
+                }
                 return
             }
-            await showCode(url,path:path,instruction:"使用飞书扫码或打开链接，确认文档只读授权。")
+            try Task.checkCancellation()
             let expiration = min(max(object["expires_in"] as? Int ?? 300,30),600)
+            larkExpiry = Date().addingTimeInterval(Double(expiration))
+            await showCode(url,path:path,instruction:createApp ? "请用同一组织的飞书再扫一次新码，确认文档权限。不会重复创建应用。" : "请用飞书扫描此码，确认文档搜索和正文读取权限。不会创建应用。")
+            try Task.checkCancellation()
             let result = try await SetupCLI.run(path,LarkConnection.arguments(["auth","login","--device-code",code,"--json"],profile:profile),seconds:expiration)
             try Task.checkCancellation()
-            lark = await LarkConnection.status(path,profile:profile)
-            if lark == .ready { note = "飞书已连接，文档搜索和正文权限已验证。" }
-            else { note = result.status == 0 ? "授权已返回，仍有文档权限未生效。请重新检测或联系组织管理员。" : "飞书授权未完成。请检查网络、授权是否过期或组织审批状态。" }
+            link = nil; qr = nil
+            guard let authorizedUser = LarkConnection.completedUser(result) else {
+                note = state == .ready ? "本次重新授权未完成。可重新检测原账号的授权状态。" : "飞书应用已保留。文档授权未完成，请重新扫码或检查组织审批状态。"
+                return
+            }
+            note = "正在验证账号和文档权限…"
+            lark = await LarkConnection.status(path,profile:profile,expectedUser:authorizedUser) { [weak self] in self?.accountLabel = $0 }
+            try Task.checkCancellation()
+            if lark == .ready { authorizationSucceeded = true; note = "飞书已连接，文档搜索和正文权限已验证。" }
+            else { note = "授权已返回，但暂未验证通过。请重新检测或联系组织管理员。" }
         } catch is CancellationError {
             note = "已取消本次连接。"
         } catch {

@@ -12,21 +12,27 @@ WeiSearch 是一款原生 macOS 搜索工具，把找资料和创建 Agent 任�
 
 https://github.com/user-attachments/assets/45cf247c-37ef-4bd1-9607-d96c8dd414e3
 
-[下载 MP4](./media/WeiSearch.mp4)
+[下载 MP4](https://raw.githubusercontent.com/Jorzro/WeiSearch/47970ae57dfc5ad3c8f254601a6e80866d426a39/media/WeiSearch.mp4)
 
 ## 安装
 
-支持 macOS。
+支持 macOS 14 及以上版本。
 
 1. 在仓库顶部选择 **Code → Download ZIP**，解压后双击 `安装 WeiSearch.command`。如果 macOS 提示安装命令行工具，确认后继续。
-2. 首次启动会检测本机 Agent CLI 和 `lark-cli`，复用已就绪的工具。Agent 配置和飞书授权可稍后完成，此时仍可使用本地搜索。
-3. 安装完成后，可在访达中搜索 **WeiSearch**。
+2. 首次启动后，输入一个文件名或关键词，按回车即可搜索本机资料。以后可在访达中打开 **WeiSearch**。
+3. 需要云文档时，在结果页点「也在飞书搜」。需要创建任务时，点「选择 Agent」，从检测到的本机工具中选择一个。
 
 也可以在解压目录打开终端，运行以下命令。
 
 ```sh
 /bin/bash "安装 WeiSearch.command"
 ```
+
+## 连接飞书和 Agent
+
+- **飞书**　已有可用配置时，确认账号即可补搜。缺少飞书 CLI 时，可在引导页安装。首次创建飞书应用需要在飞书里确认，随后会换成文档只读授权码。第二步可以稍后继续，已有应用无需重复创建。也可以点「打开飞书官方页面」完成对应步骤。
+- **搜索范围**　从结果页补搜只影响当前查询。想让后续搜索都包含飞书文档，可在「系统设置 → 搜索范围」开启「以后同时搜索飞书云文档」。
+- **Agent**　在「系统设置 → Agent 连接」或创建任务时查看安装和登录状态。按需安装、登录或确认配置。选用后可在「高级设置」中指定模型和工作目录，点「创建并前往」才会发送任务。
 
 ## 使用
 

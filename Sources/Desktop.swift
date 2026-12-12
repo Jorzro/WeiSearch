@@ -125,7 +125,6 @@ private final class Orb: NSView {
     }
     let prefs=Preferences(), input=WidgetInput()
     lazy var model=DeskModel(prefs:prefs,input:input)
-    private lazy var preflight = Preflight(prefs:prefs)
     private var ready = false
     private var pendingSearch = false
     private var ball:SearchPanel!, composer:SearchPanel!, results:ResultsWindow!, settings:NSWindow!
@@ -229,8 +228,6 @@ private final class Orb: NSView {
             self.model.settingsSection = .webSearch
             self.preferences()
         }
-        model.repairLark = { [weak self] in await self?.preflight.reconnectLark() ?? false }
-        model.repairAgent = { [weak self] in await self?.preflight.reconnectAgent() ?? false }
         let bar=NSMenu(); bar.addItem(withTitle:"",action:nil,keyEquivalent:"").submenu=menu()
         let edit=NSMenu(title:"编辑")
         for (title,key,action) in [("剪切","x","cut:"),("复制","c","copy:"),("全选","a","selectAll:")] { edit.addItem(withTitle:title,action:Selector(action),keyEquivalent:key) }
@@ -294,17 +291,17 @@ private final class Orb: NSView {
             name: NSWorkspace.activeSpaceDidChangeNotification, object: nil
         )
         NotificationCenter.default.addObserver(self,selector:#selector(screenChanged),name:NSApplication.didChangeScreenParametersNotification,object:nil)
-        if prefs.initializationCompleted {
-            finishLaunch()
-        } else {
-            Task { await initializeAndLaunch() }
+        let first = !prefs.initializationCompleted
+        if first {
+            let cloudEnabled = prefs.cloud
+            prefs.cloud = cloudEnabled
+            prefs.initializationCompleted = true
         }
-    }
-    private func initializeAndLaunch() async {
-        await preflight.completeInitialization()
-        guard !Task.isCancelled else { return }
-        prefs.initializationCompleted = true
         finishLaunch()
+        if first {
+            if !settings.isVisible && surface == .orb { search() }
+            Task { await model.agentSetup.scan(verifyLark:false, agentsOnly:true) }
+        }
     }
     private func finishLaunch() {
         ready = true
@@ -374,7 +371,8 @@ private final class Orb: NSView {
         stopWatchingSearchWindows()
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         model.handoff.terminateRunningProcess()
-        preflight.cancel()
+        model.larkSetup.cancel()
+        model.agentSetup.cancel()
         if let localKeys { NSEvent.removeMonitor(localKeys) }
         input.reset()
     }

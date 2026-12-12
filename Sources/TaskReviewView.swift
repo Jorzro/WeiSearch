@@ -2,6 +2,18 @@ import SwiftUI
 
 struct TaskReviewView: View {
     @ObservedObject var model: DeskModel
+    @ObservedObject private var prefs: Preferences
+    @ObservedObject private var setup: FirstRunSetup
+    @State private var selectingAgent = false
+    init(model:DeskModel) {
+        self.model = model
+        prefs = model.prefs
+        setup = model.agentSetup
+    }
+    private var usable: Bool {
+        guard prefs.hasSelectedAgent, let tool = SetupTool(rawValue:prefs.agent) else { return false }
+        return setup.agentReady(tool)
+    }
     @Environment(\.searchPalette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hoveredGroup: TaskMaterial.Group?
@@ -22,8 +34,11 @@ struct TaskReviewView: View {
                     HStack(alignment: .firstTextBaseline) {
                         Text("创建任务").font(.title2.weight(.semibold))
                         Spacer()
-                        Label(SetupTool.title(for: model.targetAgent), systemImage: "terminal")
-                            .font(.callout).foregroundStyle(.secondary)
+                        Button {
+                            selectingAgent = true
+                        } label: {
+                            Label(prefs.hasSelectedAgent ? SetupTool.title(for:model.targetAgent) + " · 更换" : "选择 Agent",systemImage:"terminal")
+                        }.controlSize(.small).disabled(!model.canEditTask)
                     }
                     VStack(alignment: .leading, spacing: 8) {
                         Text("任务要求").font(.headline)
@@ -93,6 +108,9 @@ struct TaskReviewView: View {
                     Button("打开原会话") { model.reopen() }.buttonStyle(MainAction()).disabled(model.isSending)
                 } else if model.lockedSubmission && !model.isSending {
                     Button("继续编辑") { model.editFailedTask() }
+                } else if !usable {
+                    Button(setup.scanning ? "正在检测…" : "选择 Agent") { selectingAgent = true }
+                        .buttonStyle(MainAction()).disabled(setup.scanning)
                 } else {
                     Button("创建并前往") { model.submit() }.buttonStyle(MainAction())
                         .disabled(!model.canEditTask || model.taskText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -100,10 +118,18 @@ struct TaskReviewView: View {
             }
             .padding(.horizontal, 25).padding(.vertical, 10)
         }
+        .sheet(isPresented:$selectingAgent) {
+            VStack(alignment:.leading,spacing:14) {
+                Text("选择 Agent").font(.title3.bold())
+                AgentConnectionView(setup:setup,prefs:prefs) { selectingAgent = false }
+                HStack { Spacer(); Button("返回任务") { selectingAgent = false }.keyboardShortcut(.cancelAction) }
+            }.padding(22).frame(width:495).searchAppearance(prefs.palette)
+        }
         .onAppear {
+            Task { await setup.scan(verifyLark:false,agentsOnly:true) }
             if expandedGroups.isEmpty {
                 expandedGroups = Set(TaskMaterial.Group.allCases.filter { group in
-                    materials.lazy.filter { $0.group == group }.prefix(4).count < 4
+                    selected.contains { $0.group == group } || materials.lazy.filter { $0.group == group }.prefix(4).count < 4
                 })
             }
         }

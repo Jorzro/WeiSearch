@@ -12,7 +12,7 @@ enum SearchProcess {
         let errors = Pipe()
         process.standardError = errors
         var env = ProcessInfo.processInfo.environment
-        env["PATH"] = InstalledTool.path
+        env["PATH"] = InstalledTool.path(for:path)
         process.environment = env
         let deadline = ProcessInfo.processInfo.systemUptime + seconds
         let streams = [pipe.fileHandleForReading,errors.fileHandleForReading]
