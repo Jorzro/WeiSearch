@@ -96,7 +96,7 @@ struct TaskReviewView: View {
             }
             Divider()
             HStack(spacing: 10) {
-                if model.isSending { ProgressView().controlSize(.small) }
+                if model.isSending || model.canStopAgentTask { ProgressView().controlSize(.small) }
                 if !model.sendStatus.isEmpty {
                     Text(model.sendStatus).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
                 }
@@ -104,16 +104,24 @@ struct TaskReviewView: View {
                 if model.canStopAgentTask {
                     Button(model.stoppingAgentTask ? "正在停止…" : "停止任务") { model.stopAgentTask() }
                         .disabled(model.stoppingAgentTask)
-                } else if model.receipt != nil {
-                    Button("打开原会话") { model.reopen() }.buttonStyle(MainAction()).disabled(model.isSending)
-                } else if model.lockedSubmission && !model.isSending {
+                }
+                if model.canEditFailedTask {
                     Button("继续编辑") { model.editFailedTask() }
-                } else if !usable {
-                    Button(setup.scanning ? "正在检测…" : "选择 Agent") { selectingAgent = true }
-                        .buttonStyle(MainAction()).disabled(setup.scanning)
-                } else {
-                    Button("创建并前往") { model.submit() }.buttonStyle(MainAction())
-                        .disabled(!model.canEditTask || model.taskText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+                if let id = model.receipt {
+                    Button("复制会话 ID") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(id, forType: .string)
+                    }.help(id)
+                    Button("打开原会话") { model.reopen() }.buttonStyle(MainAction()).disabled(model.isSending || !model.canReopenSession)
+                } else if model.canEditTask {
+                    if usable {
+                        Button("创建并前往") { model.submit() }.buttonStyle(MainAction())
+                            .disabled(model.taskText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    } else {
+                        Button(prefs.hasSelectedAgent ? "验证连接" : "选择 Agent") { selectingAgent = true }
+                            .buttonStyle(MainAction())
+                    }
                 }
             }
             .padding(.horizontal, 25).padding(.vertical, 10)
@@ -126,7 +134,7 @@ struct TaskReviewView: View {
             }.padding(22).frame(width:495).searchAppearance(prefs.palette)
         }
         .onAppear {
-            Task { await setup.scan(verifyLark:false,agentsOnly:true) }
+            Task { await setup.prepareSelectedAgent() }
             if expandedGroups.isEmpty {
                 expandedGroups = Set(TaskMaterial.Group.allCases.filter { group in
                     selected.contains { $0.group == group } || materials.lazy.filter { $0.group == group }.prefix(4).count < 4

@@ -6,7 +6,10 @@ enum SetupTool: String, CaseIterable, Identifiable {
     case lark = "lark-cli"
 
     var id: String { rawValue }
-    static let agents = allCases.filter { $0 != .lark }
+    // Only release-tested integrations can receive new tasks. Retired raw
+    // values stay decodable so users can reopen their existing sessions.
+    static let agents: [Self] = [.codex, .claude, .opencode]
+    var available: Bool { Self.agents.contains(self) }
     static func title(for id: String) -> String { Self(rawValue:id)?.title ?? id }
 
     var title: String {
@@ -20,10 +23,10 @@ enum SetupTool: String, CaseIterable, Identifiable {
     }
     var package: String {
         switch self {
-        case .codex: return "@openai/codex"
-        case .claude: return "@anthropic-ai/claude-code"
+        case .codex: return "@openai/codex@0.177.4"
+        case .claude: return "@anthropic-ai/claude-code@2.1.312"
         case .codebuddy: return "@tencent-ai/codebuddy-code"
-        case .opencode: return "@opencode/cli"
+        case .opencode: return "@opencode/cli@2.5.1"
         case .lark: return "@larksuite/cli"
         }
     }
@@ -31,7 +34,7 @@ enum SetupTool: String, CaseIterable, Identifiable {
         switch self {
         case .codex: return ["login"]
         case .claude: return ["auth", "login"]
-        case .opencode: return ["auth", "login"]
+        case .opencode: return ["auth", "login", "--standalone"]
         default: return []
         }
     }
@@ -94,30 +97,56 @@ enum SetupCLI {
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = pipe
         process.standardError = mergeErrors ? pipe : errors
-        let timeout = DispatchWorkItem { if process.isRunning { process.terminate() } }
-        try process.run()
-        let readErrors = mergeErrors ? nil : Task.detached {
-            var data = Data()
-            while let bytes = try? errors.fileHandleForReading.read(upToCount:8_192), !bytes.isEmpty {
-                if data.count < 256_000 { data.append(bytes) }
-            }
-            return String(decoding:data,as:UTF8.self)
+        // Bound both output and process exit. An inherited pipe can remain open
+        // after the CLI exits, and waitUntilExit can park a Swift worker forever.
+        let streams = mergeErrors ? [pipe.fileHandleForReading] : [pipe.fileHandleForReading, errors.fileHandleForReading]
+        for stream in streams {
+            let fd = stream.fileDescriptor
+            guard fcntl(fd,F_SETFL,fcntl(fd,F_GETFL) | O_NONBLOCK) != -1 else { throw SearchCommandError.failure }
         }
-        DispatchQueue.global().asyncAfter(deadline:.now() + .seconds(seconds),execute:timeout)
-        defer { timeout.cancel() }
-        return try await withTaskCancellationHandler(operation: {
-            var output = ""
-            for try await entry in pipe.fileHandleForReading.bytes.lines {
-                if output.utf8.count < 256_000 { output += entry + "\n" }
-                if let line { await line(entry) }
+        let deadline = ContinuousClock.now.advanced(by:.seconds(seconds))
+        try process.run()
+        defer {
+            for stream in streams { try? stream.close() }
+            if process.isRunning {
+                process.terminate()
+                DispatchQueue.global().asyncAfter(deadline:.now() + .seconds(1)) {
+                    if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+                }
             }
-            await Task.detached { process.waitUntilExit() }.value
+        }
+        var buffers = [Data(),Data()]
+        var pending = Data()
+        var chunk = [UInt8](repeating:0,count:32768)
+        while true {
             try Task.checkCancellation()
-            let diagnostics = await readErrors?.value ?? ""
-            return Result(status:process.terminationStatus,output:output,diagnostics:diagnostics)
-        }, onCancel: {
-            if process.isRunning { process.terminate() }
-        })
+            guard ContinuousClock.now < deadline else { throw SearchCommandError.timeout }
+            let exited = !process.isRunning
+            var received = false
+            for i in streams.indices {
+                let count = Darwin.read(streams[i].fileDescriptor,&chunk,chunk.count)
+                if count < 0 && errno == EINTR { received = true; continue }
+                if count < 0 && errno != EAGAIN { throw SearchCommandError.failure }
+                guard count > 0 else { continue }
+                received = true
+                buffers[i].append(contentsOf:chunk.prefix(min(count,256_000 - buffers[i].count)))
+                if i == 0, let line {
+                    pending.append(contentsOf:chunk.prefix(count))
+                    while let end = pending.firstIndex(where:{ $0 == 10 || $0 == 13 }) {
+                        let entry = String(decoding:pending[..<end],as:UTF8.self)
+                        pending.removeSubrange(...end)
+                        if !entry.isEmpty { await line(entry) }
+                    }
+                    if pending.count > 256_000 { throw CocoaError(.fileReadTooLarge) }
+                }
+            }
+            if exited && !received { break }
+            if !received { try await Task.sleep(for:.milliseconds(25)) }
+        }
+        if let line, !pending.isEmpty { await line(String(decoding:pending,as:UTF8.self)) }
+        try Task.checkCancellation()
+        return Result(status:process.terminationStatus,output:String(decoding:buffers[0],as:UTF8.self),
+                      diagnostics:String(decoding:buffers[1],as:UTF8.self))
     }
 }
 
@@ -176,6 +205,7 @@ enum LarkConnection {
         let path: String
         var runnable = false
         var login: Bool?
+        var version = ""
     }
     @Published private(set) var tools: [SetupTool:ToolState] = [:]
     @Published private(set) var scanning = false
@@ -189,10 +219,14 @@ enum LarkConnection {
     @Published private(set) var larkExpiry: Date?
     @Published private(set) var larkProfiles = [String]()
     @Published private(set) var accountLabel = ""
-    static var workBuddyDesktopOnly: Bool {
-        ["/Applications", FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications").path].contains {
-            FileManager.default.fileExists(atPath: $0 + "/WorkBuddy.app")
-        }
+    @Published private(set) var testing: SetupTool?
+    private var testTask: Task<String, Error>?
+    func stopTest() { testTask?.cancel() }
+    func finishTestBeforeQuit() async {
+        guard let testTask else { return }
+        testTask.cancel()
+        _ = await testTask.result
+        while testing != nil { await Task.yield() }
     }
     let prefs: Preferences
     private var connection: Task<Void?,Never>?
@@ -215,18 +249,28 @@ enum LarkConnection {
                       flags.allSatisfy({help.output.contains($0)}) else { return ToolState(path:path) }
             }
         }
-        if tool == .codebuddy {
-            guard let help = try? await SetupCLI.run(path, ["--help"], seconds: 12, mergeErrors:true),
-                  help.status == 0, help.output.contains("--resume"), help.output.contains("stream-json") else { return ToolState(path:path) }
+        guard tool != .lark else { return ToolState(path:path,runnable:true) }
+        guard tool.available,
+              let range = version.output.range(of: #"[0-9]+\.[0-9]+\.[0-9]+"#, options: .regularExpression) else { return ToolState(path:path) }
+        let number = String(version.output[range])
+        let args: [String]
+        let flags: [String]
+        switch tool {
+        case .codex:
+            args = ["exec","--help"]
+            flags = ["--json","--skip-git-repo-check","--image","--ephemeral","--sandbox"]
+        case .claude:
+            args = ["--help"]
+            flags = ["--resume","--session-id","stream-json","--strict-mcp-config","--tools","--no-session-persistence"]
+        case .opencode:
+            guard number.hasPrefix("2.") else { return ToolState(path:path) }
+            args = ["run","--help"]
+            flags = ["--standalone","--format","json","--session","--file","--archived"]
+        default: return ToolState(path:path)
         }
-        if tool == .opencode, version.output.range(of: #"(?<![0-9.])([2-9]|[1-9][0-9]+)\.\d+\."#,options:.regularExpression) != nil {
-            guard let result = try? await SetupCLI.run(path, ["auth","list","--format","json","--standalone"], seconds: 10), result.status == 0,
-                  let connections = try? JSONSerialization.jsonObject(with:Data(result.output.utf8)) as? [Any] else {
-                return ToolState(path:path,runnable:true)
-            }
-            return ToolState(path:path,runnable:true,login:!connections.isEmpty)
-        }
-        return ToolState(path:path,runnable:true,login:await loginState(tool, path: path))
+        guard let help = try? await SetupCLI.run(path,args,seconds:12,mergeErrors:true), help.status == 0,
+              flags.allSatisfy({ help.output.contains($0) }) else { return ToolState(path:path) }
+        return ToolState(path:path,runnable:true,login:await loginState(tool, path: path),version:number)
     }
 
     private static func loginState(_ tool: SetupTool, path: String) async -> Bool? {
@@ -234,18 +278,12 @@ enum LarkConnection {
         switch tool {
         case .codex: args = ["login","status"]
         case .claude: args = ["auth","status","--json"]
-        case .opencode: args = ["auth","list"]
+        // OpenCode 2 can use its default model without a stored credential.
         default: return nil
         }
         guard let result = try? await SetupCLI.run(path,args,seconds:5,mergeErrors:tool == .codex) else { return nil }
         if tool == .claude {
             return result.object?["loggedIn"] as? Bool
-        }
-        if tool == .opencode {
-            if result.status == 0, result.output.range(of:#"[1-9][0-9]*\s+(credentials?|environment variables?)"#,options:.regularExpression) != nil {
-                return true
-            }
-            return nil
         }
         let report = result.output.lowercased()
         if report.contains("not logged in") { return false }
@@ -262,9 +300,9 @@ enum LarkConnection {
     }
 
     func refreshAgentLogin(_ tool: SetupTool) async {
-        guard var state = tools[tool], state.runnable else { return }
+        guard tool.available, var state = tools[tool], state.runnable else { return }
         state = await Self.probe(tool, path: state.path)
-        tools[tool] = state
+        remember(state, for: tool, preferredPath: state.path)
     }
 
     func refreshLark(verify: Bool = true) async {
@@ -287,34 +325,91 @@ enum LarkConnection {
 
     private func remember(_ state: ToolState, for tool: SetupTool, preferredPath: String?) {
         tools[tool] = state
+        if tool.available, state.login == false { invalidate(tool) }
         if state.runnable, preferredPath != state.path {
             prefs.toolPaths[tool.rawValue] = state.path
         }
     }
-    func agentReady(_ tool:SetupTool) -> Bool {
-        guard let state = tools[tool], state.runnable, tool != .lark else { return false }
-        if let login = state.login { return login }
-        return [.opencode,.codebuddy].contains(tool) && prefs.confirmedAgentPaths[tool.rawValue] == state.path
+    private func signature(_ tool: SetupTool) -> [String]? {
+        guard tool.available, let state = tools[tool], state.runnable,
+              state.path == prefs.executable(tool.rawValue),
+              tool == .opencode || state.login == true else { return nil }
+        return [state.path, state.version, prefs.models[tool.rawValue] ?? ""]
     }
+
+    func agentReady(_ tool: SetupTool) -> Bool {
+        guard testing != tool, let current = signature(tool) else { return false }
+        return prefs.verifiedAgents[tool.rawValue] == current
+    }
+    func invalidate(_ tool: SetupTool) {
+        if prefs.verifiedAgents[tool.rawValue] != nil { prefs.verifiedAgents.removeValue(forKey:tool.rawValue) }
+    }
+
+    // A separate, explicitly requested test never receives the user's draft or attachments.
+    func testConnection(_ tool: SetupTool) async -> Bool {
+        guard !scanning, !connecting, testing == nil, let current = signature(tool) else {
+            note = "请先重新检测工具并完成登录。"
+            return false
+        }
+        testing = tool
+        invalidate(tool)
+        defer { testing = nil; testTask = nil }
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("WeiSearch-" + UUID().uuidString, isDirectory:true)
+        defer { try? FileManager.default.removeItem(at:dir) }
+        do {
+            try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
+            let handoff = AgentHandoff(folder: dir.appendingPathComponent("receipts"))
+            let marker = "WEISEARCH_" + UUID().uuidString.prefix(8)
+            let task = Task {
+                try await handoff.submit(key:UUID(), agent:tool.rawValue, executable:current[0], workspace:dir,
+                    prompt:"No tools. Reply with exactly " + marker, images:[], model:current[2], expectedReply:marker)
+            }
+            testTask = task
+            _ = try await task.value
+            guard !task.isCancelled, signature(tool) == current else {
+                note = "设置已改变或测试已停止，请重新测试。"
+                return false
+            }
+            prefs.verifiedAgents[tool.rawValue] = current
+            note = "\(tool.title) 已返回测试回复。"
+            return true
+        } catch {
+            note = testTask?.isCancelled == true ? "已停止连接测试。" : "测试未通过。" + error.localizedDescription
+            return false
+        }
+    }
+
+    // Opening a draft needs only its selected CLI. Never repeat discovery on
+    // every navigation or wait for unrelated tools before enabling submission.
+    func prepareSelectedAgent() async {
+        guard prefs.hasSelectedAgent, let tool = SetupTool(rawValue:prefs.agent),
+              tools[tool] == nil, !scanning, testing == nil else { return }
+        await discover([tool])
+    }
+
     func scan(verifyLark:Bool = true, agentsOnly:Bool = false) async {
-        guard !connecting, !scanning else { return }
+        guard !connecting, !scanning, testing == nil else { return }
+        await discover(agentsOnly ? SetupTool.agents : SetupTool.agents + [.lark], verifyLark:verifyLark)
+    }
+
+    private func discover(_ list:[SetupTool], verifyLark:Bool = false) async {
         scanning = true
-        let candidates = (agentsOnly ? SetupTool.agents : SetupTool.allCases).map { ($0,toolCandidates($0)) }
+        defer { scanning = false }
         let profile = prefs.larkProfile
-        let detected = await withTaskGroup(of:(SetupTool,ToolState).self,returning:[SetupTool:ToolState].self) { group in
-            for (tool,paths) in candidates { group.addTask { (tool,await Self.firstRunnable(tool,paths:paths)) } }
-            var found = [SetupTool:ToolState]()
-            for await (tool,state) in group { found[tool] = state }
-            return found
+        let candidates = list.map { ($0,toolCandidates($0)) }
+        await withTaskGroup(of:(SetupTool,ToolState,String?).self) { group in
+            for (tool,paths) in candidates {
+                group.addTask { (tool,await Self.firstRunnable(tool,paths:paths),paths.first) }
+            }
+            for await (tool,state,preferred) in group where !Task.isCancelled {
+                remember(state,for:tool,preferredPath:preferred)
+            }
         }
-        for (tool, paths) in candidates {
-            if let state = detected[tool] { remember(state, for: tool, preferredPath: paths.first) }
+        if list.contains(.lark), !Task.isCancelled {
+            if let cli = tools[.lark], cli.runnable {
+                lark = await LarkConnection.status(cli.path,profile:profile,verify:verifyLark)
+            } else { lark = nil }
         }
-        if agentsOnly { scanning = false; return }
-        if let cli = detected[.lark], cli.runnable {
-            lark = await LarkConnection.status(cli.path,profile:profile,verify:verifyLark)
-        } else { lark = nil }
-        scanning = false
     }
 
     func needsInstallVerification(_ tool: SetupTool) -> Bool {
@@ -322,6 +417,7 @@ enum LarkConnection {
     }
 
     func install(_ tool:SetupTool, verifyLark: Bool = true) async -> Bool {
+        guard tool == .lark || tool.available else { return false }
         if needsInstallVerification(tool) { return await verifyInstalled(tool, verifyLark: verifyLark) }
         guard let runtime = Bundle.main.url(forAuxiliaryExecutable: "web-search-node"),
               let npm = Bundle.main.resourceURL?.appendingPathComponent("npm/bin/npm-cli.js"),
@@ -362,6 +458,7 @@ enum LarkConnection {
             return false
         }
         pendingInstallVerification.remove(tool)
+        if tool.available { invalidate(tool) }
         tools[tool] = installed
         prefs.toolPaths[tool.rawValue] = installed.path
         if tool == .lark {
@@ -370,7 +467,8 @@ enum LarkConnection {
         return true
     }
     func login(_ tool:SetupTool) async -> Bool {
-        guard let state = tools[tool], state.runnable else { return false }
+        guard tool.available, testing == nil, let state = tools[tool], state.runnable else { return false }
+        invalidate(tool)
         do {
             let command = ([state.path]+tool.loginArguments).map(ToolTerminal.quote).joined(separator:" ")
             try await ToolTerminal.open("exec "+command, searchPath: InstalledTool.path(for: state.path))
@@ -408,6 +506,7 @@ enum LarkConnection {
         return task.isCancelled == false && lark == .ready && authorizationSucceeded
     }
     func cancel() {
+        stopTest()
         connection?.cancel()
         link = nil
         qr = nil

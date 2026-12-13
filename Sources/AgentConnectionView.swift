@@ -15,24 +15,25 @@ struct AgentConnectionView: View {
 
     private enum Request: Identifiable {
         case install(SetupTool)
-        case confirm(SetupTool, String)
+        case test(SetupTool)
 
         var id: String {
             switch self {
             case .install(let tool): return "install-" + tool.rawValue
-            case .confirm(let tool, _): return "confirm-" + tool.rawValue
+            case .test(let tool): return "test-" + tool.rawValue
             }
         }
     }
 
-    private var busy: Bool { setup.scanning || setup.connecting || working != nil }
+    private var busy: Bool { setup.scanning || setup.connecting || setup.testing != nil || working != nil }
 
     private var summary: String {
         if setup.connecting { return "等待飞书连接完成…" }
         if setup.scanning { return "正在检查本机 Agent…" }
+        if let testing = setup.testing { return "正在测试 " + testing.title }
         if prefs.hasSelectedAgent { return "当前选择 · " + SetupTool.title(for: prefs.agent) }
         let count = SetupTool.agents.filter { setup.tools[$0]?.runnable == true }.count
-        return count > 0 ? "找到 \(count) 个可运行的 Agent" : "选择一个 Agent 安装"
+        return count > 0 ? "找到 \(count) 个兼容的 CLI" : "选择一个 Agent 安装"
     }
 
     var body: some View {
@@ -58,6 +59,9 @@ struct AgentConnectionView: View {
             }
         }
         .onAppear { scan() }
+        .onChange(of: setup.scanning) { _, scanning in
+            if !scanning && SetupTool.agents.contains(where: { setup.tools[$0] == nil }) { scan() }
+        }
         .onChange(of: setup.connecting) { _, connecting in
             if !connecting && SetupTool.agents.contains(where: { setup.tools[$0] == nil }) { scan() }
         }
@@ -72,15 +76,12 @@ struct AgentConnectionView: View {
                              message: Text("从 npm 下载 \(tool.package)，安装到当前用户的 WeiSearch 工具目录。完成后会自动检查。"),
                              primaryButton: .default(Text("安装")) { install(tool) },
                              secondaryButton: .cancel(Text("取消")))
-            case .confirm(let tool, let path):
-                return Alert(title: Text("使用 \(tool.title)？"),
-                             message: Text("WeiSearch 无法自动验证账号和模型。请确认已在终端完成配置。选择后不会自动发送任务。"),
-                             primaryButton: .default(Text("已配置，使用")) {
-                                 guard !busy, let state = setup.tools[tool], state.runnable, state.path == path,
-                                       state.login == nil else { return }
-                                 prefs.confirmedAgentPaths[tool.rawValue] = path
-                                 use(tool)
-                             },
+            case .test(let tool):
+                let model = prefs.models[tool.rawValue] ?? ""
+                let target = model.isEmpty ? "CLI 当前默认模型" : model
+                return Alert(title: Text("测试 \(tool.title) 连接？"),
+                             message: Text("将向 \(target) 发送一条随机测试短句，可能消耗少量额度。不会附带任务或搜索资料。收到正确回复后再选择是否使用。"),
+                             primaryButton: .default(Text("开始测试")) { test(tool) },
                              secondaryButton: .cancel(Text("取消")))
             }
         }
@@ -102,7 +103,10 @@ struct AgentConnectionView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 4)
-            if working == tool {
+            if setup.testing == tool {
+                ProgressView().controlSize(.small)
+                Button("停止测试") { setup.stopTest() }.controlSize(.small)
+            } else if working == tool {
                 ProgressView().controlSize(.small)
             } else if let state {
                 actions(tool, state, selected: selected)
@@ -117,16 +121,15 @@ struct AgentConnectionView: View {
         if working == tool { return progress }
         guard let state else { return "待检测" }
         if setup.needsInstallVerification(tool) { return "已下载，待校验" }
+        if setup.testing == tool { return "等待模型回复…" }
         if !state.runnable {
-            if tool == .codebuddy && FirstRunSetup.workBuddyDesktopOnly {
-                return "发现 WorkBuddy 桌面版，需安装独立命令行工具"
-            }
-            return state.path.isEmpty ? "未安装" : "当前版本无法运行，需重新安装"
+            if state.path.isEmpty { return "未安装" }
+            return tool == .opencode ? "需安装兼容的 2.x 版本" : "当前版本不兼容，请安装新版"
         }
-        if state.login == true { return tool == .opencode ? "已发现凭据，未验证模型" : "已登录" }
-        if state.login == false { return "待登录" }
-        if setup.agentReady(tool) { return "已手动确认，未验证账号" }
-        return tool == .codebuddy ? "待确认 · 在终端输入 /login 登录" : "登录状态待确认"
+        if setup.agentReady(tool) { return "上次连接测试通过" }
+        if tool == .opencode { return "可直接测试，也可先配置服务商" }
+        if state.login == true { return "已登录，待测试" }
+        return state.login == false ? "待登录" : "暂时无法确认登录状态"
     }
 
     @ViewBuilder
@@ -135,18 +138,29 @@ struct AgentConnectionView: View {
             Button("重新校验") { install(tool) }.accessibilityLabel("重新校验 \(tool.title)")
         } else if !state.runnable {
             Button("安装…") { request = .install(tool) }.accessibilityLabel("安装 \(tool.title)")
-        } else if setup.agentReady(tool) {
-            if selected && onUse == nil {
-                Text("已选用").font(.callout).foregroundStyle(.secondary)
-            } else {
-                Button("使用") { use(tool) }.accessibilityLabel("使用 \(tool.title)")
-            }
-        } else if state.login == nil && [.codebuddy, .opencode].contains(tool) {
-            Button("去配置") { login(tool) }.accessibilityLabel("配置 \(tool.title)")
-            Button("确认使用…") { request = .confirm(tool, state.path) }
-                .accessibilityLabel("确认使用 \(tool.title)")
-        } else {
+        } else if tool != .opencode && state.login != true {
             Button("登录") { login(tool) }.accessibilityLabel("登录 \(tool.title)")
+        } else {
+            let ready = setup.agentReady(tool)
+            if !ready {
+                Button(tool == .opencode ? "配置服务" : "重新登录") { login(tool) }
+                    .accessibilityLabel("配置 \(tool.title)")
+            }
+            Button(ready ? "重测" : "测试连接") { request = .test(tool) }
+                .accessibilityLabel("测试 \(tool.title) 连接")
+            if ready && (!selected || onUse != nil) {
+                Button(selected ? "返回任务" : "使用") { use(tool) }.accessibilityLabel("使用 \(tool.title)")
+            }
+        }
+    }
+
+    private func test(_ tool: SetupTool) {
+        guard !busy else { return }
+        notice = ""
+        waitingForLogin = nil
+        Task {
+            _ = await setup.testConnection(tool)
+            notice = setup.note
         }
     }
 

@@ -141,12 +141,16 @@ enum WidgetSearch {
     private static let skippedDirs = Set(["node_modules","DerivedData","vendor","dist","build","target","Pods","__pycache__"])
     private static let fileKeys: Set<URLResourceKey> = [.isRegularFileKey,.isDirectoryKey,.isSymbolicLinkKey,.fileSizeKey,.isUbiquitousItemKey,.ubiquitousItemDownloadingStatusKey]
 
-    static func run(query:String, context:[String] = [], roots:[URL], cloud:Bool, larkPath:String, larkProfile:String = "",
-                    folderBookmarks:[String:Data] = [:], refreshBookmark:(@Sendable (String,Data) async -> Void)? = nil,
+    static func run(query:String, context:[String] = [], roots:[URL], cloud:Bool, larkOverride:String, larkProfile:String = "",
+                    folderBookmarks:[String:Data] = [:], onCloudKeyword: @MainActor @Sendable (String) -> Void,
+                    refreshBookmark:(@Sendable (String,Data) async -> Void)? = nil,
                     onPartial:(@Sendable (SearchBatch) async -> Void)? = nil) async -> SearchBatch {
         let q = query.trimmingCharacters(in:.whitespacesAndNewlines)
-        guard !q.isEmpty else { return SearchBatch(hits:[],notices:[]) }
+        guard !Task.isCancelled, !q.isEmpty else { return SearchBatch(hits:[],notices:[]) }
+        // Reuse the background parse for the supplement button, even in local-only mode.
         let intent = SearchQuery(q, context: context)
+        await onCloudKeyword(String(intent.cloudKeyword.prefix(30)))
+        guard !Task.isCancelled else { return SearchBatch(hits:[],notices:[]) }
         let results = Results(cloudEnabled:cloud)
         let emit: @Sendable () async -> Void = {
             if let onPartial, !Task.isCancelled { await onPartial(results.batch()) }
@@ -164,6 +168,9 @@ enum WidgetSearch {
             }
             if cloud {
                 group.addTask {
+                    guard !Task.isCancelled else { return }
+                    let larkPath = InstalledTool.resolve("lark-cli", override: larkOverride)
+                    guard !Task.isCancelled else { return }
                     let batch = SearchCloud.find(intent,larkPath,profile:larkProfile)
                     let hits = batch.hits.map { (intent.score($0.title)*2 + intent.score($0.title + "\n" + $0.snippet), $0) }
                     await results.finishCloud(hits,batch.notices,issue:batch.cloudIssue)

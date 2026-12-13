@@ -64,7 +64,7 @@ enum InstalledTool {
     }
 
     private static func executableNames(_ name: String) -> [String] {
-        name == "codebuddy" ? ["codebuddy", "cbc"] : [name]
+        name == "codebuddy" ? ["codebuddy", "cbc", "codebuddy-code"] : [name]
     }
 
     static func managedCandidates(_ name: String) -> [String] {
@@ -77,8 +77,13 @@ enum InstalledTool {
         let fm = FileManager.default
         let configured = override.isEmpty ? [] : [(override as NSString).expandingTildeInPath]
         let names = executableNames(name)
-        var choices = configured + managedCandidates(name) + directories.flatMap { dir in names.map { dir+"/"+$0 } }
-        if name == "codex" { choices.append("/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex") }
+        // The desktop and its bundled CLI share the same supported model list.
+        // A path chosen in settings always wins.
+        let desktop = name == "codex" ? [
+            NSWorkspace.shared.urlForApplication(withBundleIdentifier:"com.openai.codex")?.path,
+            "/Applications/ChatGPT.app", "/Applications/Codex.app"
+        ].compactMap { $0 }.map { $0 + "/Contents/Resources/codex-cli/bin/codex" } : []
+        let choices = configured + desktop + managedCandidates(name) + directories.flatMap { dir in names.map { dir+"/"+$0 } }
         var seen = Set<String>()
         return choices.filter { seen.insert($0).inserted && fm.isExecutableFile(atPath: $0) }
     }
@@ -113,9 +118,11 @@ enum OrbSize {
     @Published var workspace: String { didSet { d.set(workspace,forKey:"workspace") } }
     @Published var models: [String:String] { didSet { d.set(models,forKey:"agentModels") } }
     @Published var toolPaths: [String:String] { didSet { d.set(toolPaths,forKey:"toolPaths") } }
-    var hasSelectedAgent: Bool { d.string(forKey:"agent") != nil }
+    var hasSelectedAgent: Bool {
+        d.string(forKey:"agent") == agent && SetupTool(rawValue:agent)?.available == true
+    }
     var initializationCompleted: Bool { didSet { d.set(initializationCompleted,forKey:"initializationCompleted") } }
-    @Published var confirmedAgentPaths: [String:String] { didSet { d.set(confirmedAgentPaths,forKey:"confirmedAgentPaths") } }
+    @Published var verifiedAgents: [String:[String]] { didSet { d.set(verifiedAgents,forKey:"verifiedAgentConnections") } }
     @Published var larkProfile: String { didSet { d.set(larkProfile,forKey:"larkProfile") } }
     @Published var webProviders: Set<WebSearchProvider> {
         didSet { d.set(webProviders.map(\.rawValue).sorted(), forKey: "webSearchProviders") }
@@ -128,7 +135,7 @@ enum OrbSize {
     init(defaults: UserDefaults = .standard) {
         d = defaults
         initializationCompleted = defaults.bool(forKey:"initializationCompleted") || defaults.bool(forKey:"setupFinished")
-        confirmedAgentPaths = defaults.dictionary(forKey:"confirmedAgentPaths") as? [String:String] ?? [:]
+        verifiedAgents = defaults.dictionary(forKey:"verifiedAgentConnections") as? [String:[String]] ?? [:]
         larkProfile = defaults.string(forKey:"larkProfile") ?? ""
         let storedShortcut = defaults.data(forKey: "hotkey").flatMap { try? JSONDecoder().decode(SearchShortcut.self, from: $0) }
             ?? SearchShortcut(legacy: defaults.string(forKey: "hotkey"))
@@ -164,7 +171,9 @@ enum OrbSize {
         let legacy = documents.appendingPathComponent("飞书搜索任务",isDirectory:true)
         var isDirectory: ObjCBool = false
         if files.fileExists(atPath:legacy.path,isDirectory:&isDirectory), isDirectory.boolValue { return legacy }
-        return documents.appendingPathComponent("WeiSearch 任务",isDirectory:true)
+        let existing = documents.appendingPathComponent("WeiSearch 任务",isDirectory:true)
+        if files.fileExists(atPath:existing.path,isDirectory:&isDirectory), isDirectory.boolValue { return existing }
+        return files.homeDirectoryForCurrentUser.appendingPathComponent("WeiSearch 任务",isDirectory:true)
     }
     @discardableResult func pickFolders(startingAt:URL? = nil) -> Bool {
         let panel = NSOpenPanel()
@@ -240,6 +249,7 @@ struct QueryContext {
     @Published private(set) var stoppingAgentTask = false
     @Published var sendStatus = ""
     @Published var receipt: String?
+    @Published private var sessionReady = false
     @Published var source: SearchHit?
     @Published var context = QueryContext(question:"",images:[],page:"")
     @Published var shortcutError = ""
@@ -247,7 +257,7 @@ struct QueryContext {
     var setShortcutRecording: (Bool) -> Void = { _ in }
     let prefs: Preferences
     let input: WidgetInput
-    let handoff = AgentHandoff()
+    let handoff: AgentHandoff
     var showResults: () -> Void = {}
     var showComposer: () -> Void = {}
     var showWebSettings: () -> Void = {}
@@ -257,7 +267,7 @@ struct QueryContext {
     lazy var agentSetup = FirstRunSetup(prefs:prefs)
     private var extraCloudTask: Task<Void,Never>?
     private var extraCloud: SearchBatch?
-    private(set) var submittedCloudQuery = ""
+    @Published private(set) var submittedCloudQuery = ""
     private(set) var cloudRequestId = UUID()
     private func merge(_ initial: SearchBatch) -> SearchBatch {
         guard let supplement = extraCloud else { return initial }
@@ -295,12 +305,13 @@ struct QueryContext {
     private var webGeneration = UUID()
     private var generation = UUID()
     private var submitKey = UUID()
-    private var agentSubmission: Task<Void, Never>?
+    @Published private var agentSubmission: Task<Void, Never>?
     private var submittedTask: (prompt: String, images: [URL])?
     private var frozenAgent: String?
     var targetAgent: String { frozenAgent ?? prefs.agent }
     var lockedSubmission: Bool { frozenAgent != nil && handoff.hasRecord(key:submitKey) }
-    init(prefs: Preferences, input: WidgetInput) {
+    init(prefs: Preferences, input: WidgetInput, handoff: AgentHandoff? = nil) {
+        self.handoff = handoff ?? AgentHandoff()
         self.prefs = prefs
         self.input = input
         webSearchEnabled = prefs.webSearchEnabled
@@ -324,7 +335,7 @@ struct QueryContext {
         searchTask?.cancel()
         extraCloudTask?.cancel(); extraCloudTask = nil; extraCloud = nil; recoveringCloud = false
         cloudRequestId = UUID()
-        submittedCloudQuery = String(SearchQuery(lookup,context:typed.isEmpty ? [] : attachments).cloudKeyword.prefix(30))
+        submittedCloudQuery = ""
         let id = UUID(); generation = id
         if context.page != web { taskMaterialSelection.remove(.page) }
         context = QueryContext(question:question,images:input.images,page:web,searchTopic:typed)
@@ -344,20 +355,26 @@ struct QueryContext {
         }
         let roots = prefs.folders.map { URL(fileURLWithPath:$0,isDirectory:true) }
         let bookmarks = prefs.folderBookmarks
-        let cloud = prefs.cloud, exe = prefs.executable("lark-cli"), profile = prefs.larkProfile
+        let cloud = prefs.cloud, larkOverride = prefs.toolPaths["lark-cli"] ?? "", profile = prefs.larkProfile
         showResults()
         if submitWeb { searchWeb(typed) }
         guard shouldSearch else { return }
         searchTask = Task {
-            let batch = await WidgetSearch.run(query:lookup,context:typed.isEmpty ? [] : attachments,
-                                               roots:roots,cloud:cloud,larkPath:exe,larkProfile:profile,folderBookmarks:bookmarks,
-                                               refreshBookmark: { path, bookmark in
-                await MainActor.run {
-                    guard self.generation == id, self.prefs.folders.contains(path),
-                          self.prefs.folderBookmarks[path] == bookmarks[path] else { return }
-                    self.prefs.folderBookmarks[path] = bookmark
+            let batch = await WidgetSearch.run(
+                query: lookup, context: typed.isEmpty ? [] : attachments, roots: roots,
+                cloud: cloud, larkOverride: larkOverride, larkProfile: profile, folderBookmarks: bookmarks,
+                onCloudKeyword: { keyword in
+                    guard !Task.isCancelled, self.generation == id else { return }
+                    self.submittedCloudQuery = keyword
+                },
+                refreshBookmark: { path, bookmark in
+                    await MainActor.run {
+                        guard self.generation == id, self.prefs.folders.contains(path),
+                              self.prefs.folderBookmarks[path] == bookmarks[path] else { return }
+                        self.prefs.folderBookmarks[path] = bookmark
+                    }
                 }
-            }) { partial in
+            ) { partial in
                 await MainActor.run {
                     guard self.generation == id, partial.revision > self.searchBatch.revision else { return }
                     self.searchBatch = self.merge(partial)
@@ -550,7 +567,11 @@ struct QueryContext {
     }
 
     private func releaseTaskSubmission() {
+        // A previous accepted session continues independently of the next draft.
         submitKey = UUID()
+        sessionReady = false
+        agentSubmission = nil
+        stoppingAgentTask = false
         submittedTask = nil
         frozenAgent = nil
     }
@@ -565,6 +586,10 @@ struct QueryContext {
         let req = taskText.trimmingCharacters(in:.whitespacesAndNewlines)
         guard !req.isEmpty else { return }
         let agent = frozenAgent ?? prefs.agent
+        guard let tool = SetupTool(rawValue:agent), agentSetup.agentReady(tool) else {
+            sendStatus = "请先在「选择 Agent」中测试连接。"
+            return
+        }
         let exe = prefs.executable(agent)
         guard FileManager.default.isExecutableFile(atPath:exe) else {
             sendStatus = "找不到 \(SetupTool.title(for: agent))。请在「系统设置 → Agent 连接」配置后重试。"
@@ -587,27 +612,63 @@ struct QueryContext {
         )
         frozenAgent = agent
         submittedTask = submission
-        isSending = true; sendStatus = "正在提交给 \(agent)…"
+        let title = SetupTool.title(for: agent)
+        let model = prefs.models[agent] ?? ""
+        isSending = true
+        sendStatus = "正在创建 \(title) 会话…"
         let key = submitKey
         agentSubmission = Task {
             defer {
-                agentSubmission = nil
-                stoppingAgentTask = false
-                isSending = false
+                if key == submitKey {
+                    agentSubmission = nil
+                    stoppingAgentTask = false
+                    isSending = false
+                }
             }
+            var opened = false
             do {
-                let id = try await handoff.submit(key:key,agent:agent,executable:exe,workspace:workspace,prompt:submission.prompt,images:submission.images,model:prefs.models[agent] ?? "")
+                let id = try await handoff.submit(key: key, agent: agent, executable: exe, workspace: workspace,
+                                                  prompt: submission.prompt, images: submission.images, model: model,
+                                                  onProgress: { status in
+                    guard key == self.submitKey, !Task.isCancelled else { return }
+                    self.sendStatus = status
+                }, onSession: { id in
+                    guard key == self.submitKey, !Task.isCancelled else { return }
+                    self.receipt = id
+                    self.isSending = false
+                    self.sendStatus = "\(title) 会话已创建，首轮执行中。"
+                }, onCodexReady: {
+                    guard key == self.submitKey, !Task.isCancelled else { return }
+                    self.sessionReady = true
+                    if self.stage == .prepare, self.canOpenAgentWindow(), self.handoff.openLiveCodex(key: key) {
+                        opened = true
+                        self.dismissForAgent()
+                    }
+                })
+                guard key == submitKey else { return }
                 receipt = id
                 try Task.checkCancellation()
-                await openSubmittedSession(key)
+                agentSubmission = nil
+                sendStatus = "\(title) 首轮已完成，可打开原会话。"
+                if !opened, stage == .prepare, canOpenAgentWindow() {
+                    isSending = true
+                    await openSubmittedSession(key)
+                }
             } catch {
+                guard key == submitKey else { return }
+                if !stoppingAgentTask, AgentHandoff.requiresVerification(error) { agentSetup.invalidate(tool) }
                 receipt = handoff.sessionID(key:key)
                 sendStatus = stoppingAgentTask ? "已停止 Agent 任务。" : error.localizedDescription
-                if receipt == nil, stoppingAgentTask || !handoff.hasRecord(key: key) { releaseTaskSubmission() }
+                if receipt == nil, stoppingAgentTask || !handoff.hasRecord(key: key) {
+                    isSending = false
+                    releaseTaskSubmission()
+                }
             }
         }
     }
-    var canStopAgentTask: Bool { isSending && receipt == nil && agentSubmission != nil }
+    var canOpenAgentWindow: () -> Bool = { true }
+    var canStopAgentTask: Bool { agentSubmission != nil }
+    var canReopenSession: Bool { receipt != nil && (!canStopAgentTask || sessionReady) }
 
     func stopAgentTask() {
         guard canStopAgentTask, !stoppingAgentTask else { return }
@@ -616,14 +677,18 @@ struct QueryContext {
         agentSubmission?.cancel()
     }
 
+    var canEditFailedTask: Bool {
+        !isSending && !canStopAgentTask && lockedSubmission && (receipt == nil || handoff.failed(key: submitKey))
+    }
     func editFailedTask() {
-        guard !isSending, receipt == nil, lockedSubmission else { return }
+        guard canEditFailedTask else { return }
         releaseTaskSubmission()
+        receipt = nil
         sendStatus = ""
     }
 
     func reopen() {
-        guard !isSending, receipt != nil else { return }
+        guard !isSending, canReopenSession else { return }
         let key = submitKey
         isSending = true
         Task {
@@ -636,10 +701,12 @@ struct QueryContext {
         sendStatus = "会话已创建，正在打开…"
         do {
             try await handoff.reopen(key: key)
-            sendStatus = "会话已打开"
+            guard key == submitKey else { return }
+            sendStatus = canStopAgentTask ? "已打开会话，首轮执行中。" : "已请求打开原会话。"
             dismissForAgent()
         } catch {
-            sendStatus = "会话已创建，打开失败。可再次点「打开原会话」。"
+            guard key == submitKey else { return }
+            sendStatus = "会话已创建。" + error.localizedDescription
         }
     }
 }

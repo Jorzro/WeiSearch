@@ -147,7 +147,9 @@ struct ComposerView: View {
                     Divider().frame(height:17).padding(.horizontal,1)
                     ToolButton(title:"展开半屏",symbol:"arrow.up.left.and.arrow.down.right"){model.showResults()}
                 }
-                SearchAttachments(input: input, editingPage: $addPage)
+                if !input.images.isEmpty || !input.pageContext.isEmpty || !input.notice.isEmpty {
+                    SearchAttachments(input: input, editingPage: $addPage)
+                }
             }.padding(.horizontal,13).padding(.vertical,8)
                 .fixedSize(horizontal:false,vertical:true)
                 .onGeometryChange(for:CGFloat.self) { $0.size.height } action: { fitContent($0) }
@@ -367,7 +369,7 @@ struct ResultsView: View {
                 }.padding(.horizontal,25).padding(.top,13)
             }
             ScrollView {
-                VStack(alignment:.leading,spacing:8) {
+                LazyVStack(alignment:.leading,spacing:8) {
                     let batch = model.searchBatch
                     if batch.cloudState != .hidden {
                         resultGroup(.cloud,title:"飞书云文档",symbol:"doc.text",tint:prefs.color,state:batch.cloudState,

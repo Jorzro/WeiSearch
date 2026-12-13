@@ -3,7 +3,7 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd -P)"
 developer_id="${WEISEARCH_DEVELOPER_ID:-}"
 notary_profile="${WEISEARCH_NOTARY_PROFILE:-}"
-if [[ -n "$developer_id" || -n "$notary_profile" ]]; then
+if [[ "${1:-}" == "--release" || -n "$developer_id" || -n "$notary_profile" ]]; then
   if [[ "$developer_id" != 'Developer ID Application: '* || -z "$notary_profile" ]]; then
     echo '分发构建需要 Developer ID Application 证书名称及 notarytool 钥匙串配置名。' >&2
     exit 1
@@ -73,6 +73,10 @@ if [[ -n "$developer_id" ]]; then
   xcrun stapler staple "$app"
   xcrun stapler validate "$app"
   spctl --assess --type execute --verbose=2 "$app"
+  # The submission ZIP predates stapling. Ship only the validated application.
+  version="$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$app/Contents/Info.plist")"
+  download="WeiSearch-$version-$architecture.zip"
+  ditto -c -k --sequesterRsrc --keepParent "$app" "$stage/$download"
 fi
 codesign --verify --deep --strict "$app"
 if [[ -e "$out" ]]; then
@@ -83,5 +87,9 @@ fi
 if ! mv "$app" "$out"; then
   if [[ -d "$stage/previous.app" ]]; then mv "$stage/previous.app" "$out"; fi
   exit 1
+fi
+if [[ -n "$developer_id" ]]; then
+  mv "$stage/$download" "$build_directory/$download"
+  echo "$build_directory/$download"
 fi
 echo "$out"

@@ -43,6 +43,7 @@ private final class Orb: NSView {
     private var face: OrbFaceHost?
     var click = {}
     var settle = {}
+    var beginDrag = {}
     var start = NSPoint.zero, origin = NSPoint.zero
     var dragged = false
     var resizeSide: NSRectEdge?
@@ -87,7 +88,7 @@ private final class Orb: NSView {
     }
     override func mouseDragged(with event:NSEvent) {
         let p=NSEvent.mouseLocation
-        if hypot(p.x-start.x,p.y-start.y)>3 { dragged=true }
+        if !dragged, hypot(p.x-start.x,p.y-start.y)>3 { beginDrag(); dragged=true }
         if dragged, let side=resizeSide {
             let dx=p.x-start.x,dy=p.y-start.y
             let delta:CGFloat
@@ -129,8 +130,10 @@ private final class Orb: NSView {
     private var ball:SearchPanel!, composer:SearchPanel!, results:ResultsWindow!, settings:NSWindow!
     private enum Surface { case orb, bar, detail }
     private var surface: Surface = .orb
+    private let transition = SearchTransition()
     private var resumesResults = false
     private var resultScreen: NSScreen?
+    private var hasOpenedBar = false
     private var item:NSStatusItem!, bag=Set<AnyCancellable>(), shortcut:EventHotKeyRef?
     private var localKeys: Any?
     private var outsideClick: Any?
@@ -155,6 +158,21 @@ private final class Orb: NSView {
         window.isMovableByWindowBackground = true
         window.hasShadow = true
     }
+    // Keep the mask on a plain, bottom-up layer, separate from SwiftUI's own layers.
+    private func install(_ host: NSView, in window: NSWindow) {
+        let container = NSView(frame: NSRect(origin: .zero, size: window.frame.size))
+        container.wantsLayer = true
+        host.frame = container.bounds
+        host.autoresizingMask = [.width, .height]
+        container.addSubview(host)
+        window.contentView = container
+        for event in [NSWindow.willMoveNotification, NSWindow.willStartLiveResizeNotification] {
+            NotificationCenter.default.addObserver(self, selector: #selector(endTransition), name: event, object: window)
+        }
+    }
+
+    @objc private func endTransition() { transition.finish() }
+
     func applicationDidFinishLaunching(_ notification:Notification) {
         NSApp.setActivationPolicy(.regular)
         DistributedNotificationCenter.default().addObserver(self,selector:#selector(openSearchSurface),name:Self.reopenSearch,object:String(ProcessInfo.processInfo.processIdentifier))
@@ -191,12 +209,14 @@ private final class Orb: NSView {
         orb.toolTip = "展开搜索（右键打开菜单）"
         orb.setAccessibilityHelp("点击展开搜索，右键打开 WeiSearch 菜单")
         orb.click = { self.openSearchSurface() }
+        orb.beginDrag = { [weak self] in self?.transition.finish() }
         orb.settle = {
             self.snap()
             let size = Double(self.ball.frame.width)
             if size != self.prefs.orbSize { self.prefs.orbSize = size }
         }
         orb.menu = menu()
+        orb.wantsLayer = true
         ball.contentView = orb
         let screen=NSScreen.main?.visibleFrame ?? .zero
         let stored=UserDefaults.standard.string(forKey:"orb.origin")
@@ -205,8 +225,10 @@ private final class Orb: NSView {
             DispatchQueue.main.async { self?.fitSearchBar(height) }
         }))
         host.sizingOptions = []
-        composer.contentView = host
-        results.contentView=PanelHost(rootView:ResultsView(model:model,input:input,prefs:prefs))
+        install(host, in: composer)
+        let detail = PanelHost(rootView: ResultsView(model: model, input: input, prefs: prefs))
+        detail.sizingOptions = []
+        install(detail, in: results)
         settings=NSWindow(contentRect:NSRect(x:0,y:0,width:740,height:530),styleMask:[.titled,.closable,.resizable,.miniaturizable],backing:.buffered,defer:false)
         settings.level = .normal
         settings.collectionBehavior = [.primary,.fullScreenPrimary,.fullScreenAllowsTiling]
@@ -220,7 +242,11 @@ private final class Orb: NSView {
         titleControl.view = sidebar
         settings.addTitlebarAccessoryViewController(titleControl)
          settings.title="系统设置"; settings.isReleasedWhenClosed=false; settings.contentView=NSHostingView(rootView:SettingsView(prefs:prefs,model:model)); settings.center()
-        model.dismissForAgent={self.showOrb()}
+        model.dismissForAgent = { self.showOrb(resumingResults: self.model.canStopAgentTask) }
+        model.canOpenAgentWindow = { [weak self] in
+            guard let self else { return false }
+            return self.surface == .detail && self.results.isKeyWindow && NSApp.isActive
+        }
         composer.stepDown={self.showOrb()}
         results.stepDown={self.search()}
         model.showComposer={self.search()}; model.showResults={self.showResults()}
@@ -305,10 +331,18 @@ private final class Orb: NSView {
             prefs.initializationCompleted = true
         }
         finishLaunch()
+        // Prepare the initial hosted layouts offscreen, before the first click.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.surface == .orb, !self.transition.isRunning else { return }
+            for window in [self.composer!, self.results!] {
+                window.contentView?.layoutSubtreeIfNeeded()
+                window.contentView?.displayIfNeeded()
+            }
+        }
         if first {
             if !settings.isVisible && surface == .orb { search() }
-            Task { await model.agentSetup.scan(verifyLark:false, agentsOnly:true) }
         }
+        Task { await model.agentSetup.prepareSelectedAgent() }
     }
     private func finishLaunch() {
         ready = true
@@ -375,6 +409,23 @@ private final class Orb: NSView {
             catch { let alert=NSAlert(error:error); alert.runModal() }
         }
     }
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if model.handoff.hasActiveTasks {
+            let alert = NSAlert()
+            alert.messageText = "还有 Agent 任务在执行"
+            alert.informativeText = "退出 WeiSearch 会中断正在执行的任务。"
+            alert.addButton(withTitle: "继续运行")
+            alert.addButton(withTitle: "停止并退出")
+            guard alert.runModal() == .alertSecondButtonReturn else { return .terminateCancel }
+        }
+        guard model.agentSetup.testing != nil else { return .terminateNow }
+        Task {
+            await model.agentSetup.finishTestBeforeQuit()
+            sender.reply(toApplicationShouldTerminate:true)
+        }
+        return .terminateLater
+    }
+
     func applicationWillTerminate(_ notification:Notification) {
         stopWatchingSearchWindows()
         NSWorkspace.shared.notificationCenter.removeObserver(self)
@@ -389,7 +440,8 @@ private final class Orb: NSView {
     }
     @objc private func quit(){NSApp.terminate(nil)}
     @objc private func closeWindow(){
-        if NSApp.keyWindow === results { search() }
+        if surface == .orb, transition.isRunning { transition.finish() }
+        else if NSApp.keyWindow === results { search() }
         else if NSApp.keyWindow === composer { showOrb() }
         else { NSApp.keyWindow?.orderOut(nil) }
     }
@@ -429,7 +481,7 @@ private final class Orb: NSView {
         }
     }
     private func updateOrbVisibility() {
-        guard ready else { return }
+        guard ready, !transition.isRunning else { return }
         // A window can be momentarily occluded while macOS is ordering it.
         // Keep the entry point reachable without dismissing the user's search.
         if let window = activeSearchWindow, window.isVisible, window.isOnActiveSpace,
@@ -447,12 +499,23 @@ private final class Orb: NSView {
     }
     private func showOrb(resumingResults: Bool = false) {
         resumesResults = resumingResults
-        surface = .orb
         input.searchFocus.send(nil)
         stopWatchingSearchWindows()
-        updateOrbVisibility()
-        if results.isVisible { results.orderOut(nil) }
-        if composer.isVisible { composer.orderOut(nil) }
+        changeSurface(to: .orb)
+    }
+    private func changeSurface(to next: Surface) {
+        // The old panel can remain onscreen during a reversal. End dictation at
+        // the logical handoff so late speech results cannot overwrite new input.
+        if surface == .bar, next != .bar, input.isListening { input.toggleVoice() }
+        let source = activeSearchWindow ?? ball!
+        surface = next
+        let target = activeSearchWindow ?? ball!
+        transition.move(from: source, to: target, orb: ball, palette: prefs.palette) {
+            if next == .orb { revealOrb() }
+            else { present(target) }
+        } completion: { [weak self] in
+            self?.updateOrbVisibility()
+        }
     }
     @objc private func searchWindowBecameKey(_ notification: Notification) {
         if let window = notification.object as? NSWindow { focusSearch(in: window) }
@@ -475,7 +538,7 @@ private final class Orb: NSView {
     private func present(_ window:NSWindow) {
         if NSApp.isHidden { NSApp.unhideWithoutActivation() }
         let searchWindow = window === composer || window === results
-        if searchWindow { window.orderFrontRegardless() }
+        if searchWindow, !NSApp.isActive { window.orderFrontRegardless() }
         if !NSApp.isActive { NSApp.activate() }
         window.makeKeyAndOrderFront(nil)
         if window === results { window.makeMain() }
@@ -513,31 +576,29 @@ private final class Orb: NSView {
         let screen = (surface == .detail ? results.screen : nil) ?? ball.screen ?? NSScreen.main
         if !composer.isVisible {
             let b = ball.frame
-            composer.setFrameOrigin(NSPoint(x:b.midX-composer.frame.width/2,y:b.midY-composer.frame.height/2))
-            fit(composer,screen)
+            var frame = composer.frame
+            if surface != .detail || !hasOpenedBar || composer.screen != screen {
+                frame.origin = NSPoint(x: b.midX - frame.width / 2, y: b.midY - frame.height / 2)
+            }
+            if let screen { frame = fittedFrame(frame, in: screen.visibleFrame) }
+            composer.setFrame(frame, display: false)
         }
         resumesResults = false
-        surface = .bar
-        present(composer)
-        if results.isVisible { results.orderOut(nil) }
-        updateOrbVisibility()
+        hasOpenedBar = true
+        changeSurface(to: .bar)
     }
     private func showResults(){
         guard ready else { return }
-        let screen = (composer.isVisible ? composer.screen : nil) ?? ball.screen ?? NSScreen.main
+        let screen = activeSearchWindow?.screen ?? ball.screen ?? NSScreen.main
         if let screen, resultScreen !== screen {
             let f=screen.visibleFrame
             let size=NSSize(width:max(590,f.width*0.66),height:max(390,f.height*0.75))
-            results.setFrame(NSRect(x:f.midX-size.width/2,y:f.midY-size.height/2,width:size.width,height:size.height),display:true)
+            results.setFrame(NSRect(x:f.midX-size.width/2,y:f.midY-size.height/2,width:size.width,height:size.height),display:false)
             resultScreen = screen
         }
         resumesResults = false
-        surface = .detail
         fit(results,screen)
-        // Keep a key window during the handoff so macOS doesn't return focus to the previous app.
-        present(results)
-        if composer.isVisible { composer.orderOut(nil) }
-        updateOrbVisibility()
+        changeSurface(to: .detail)
     }
     private func requestForegroundActivation() {
         guard !NSApp.isActive else { return }
@@ -546,6 +607,7 @@ private final class Orb: NSView {
         NSWorkspace.shared.openApplication(at:Bundle.main.bundleURL,configuration:configuration)
     }
     @objc private func screenChanged(){
+        transition.finish()
         snap()
         for w in [composer!,results!,settings!] {fit(w,w.screen)}
         updateOrbVisibility()
@@ -553,6 +615,7 @@ private final class Orb: NSView {
     private func fitSearchBar(_ measured:CGFloat) {
         let height = max(44,ceil(measured))
         guard abs(composer.frame.height-height)>0.5 || composer.maxSize.height != height else {return}
+        if composer === activeSearchWindow { transition.finish() }
         var frame = composer.frame
         frame.origin.y += frame.height-height
         frame.size.height = height

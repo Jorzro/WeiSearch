@@ -169,7 +169,7 @@ struct SettingsView: View {
                             AgentConnectionView(setup:model.agentSetup,prefs:prefs)
                         }
                         DisclosureGroup("高级设置") {
-                            if prefs.hasSelectedAgent { group("提交任务") { agentSubmissionSettings } }
+                            group("提交任务") { agentSubmissionSettings }
                             group("命令行工具") {
                                 ForEach(SetupTool.agents) { agent in tool(agent.rawValue) }
                             }
@@ -191,19 +191,21 @@ struct SettingsView: View {
         }
     }
     private var agentSubmissionSettings: some View {
-        let agent = prefs.agent
         let workPath = prefs.workURL.path
         return VStack(spacing: 8) {
-            agentSettingRow("模型") {
-                TextField("使用 CLI 默认模型", text: Binding(
-                    get: { prefs.models[agent] ?? "" },
-                    set: { prefs.models[agent] = $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                ))
-                .id(agent)
-                .textFieldStyle(.roundedBorder)
-                .accessibilityLabel("模型")
-                .frame(width: 184)
+            ForEach(SetupTool.agents) { tool in
+                let agent = tool.rawValue
+                agentSettingRow(tool.title + " 模型") {
+                    TextField("使用 CLI 默认模型", text: Binding(
+                        get: { prefs.models[agent] ?? "" },
+                        set: { prefs.models[agent] = $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    ))
+                    .textFieldStyle(.roundedBorder)
+                    .accessibilityLabel(tool.title + " 模型")
+                    .frame(width: 184)
+                }
             }
+            note("更改模型后，请重新测试对应的连接。")
 
             Divider()
 
@@ -285,7 +287,7 @@ struct SettingsView: View {
         let path=prefs.executable(name)
         return VStack(alignment:.leading,spacing:5) {
             HStack { Text(name).font(.body.monospaced()); Spacer()
-                if prefs.toolPaths[name] != nil { Button("自动查找") { prefs.toolPaths[name]=nil;checked[name]=nil }.help("自动查找命令行工具") }
+                if prefs.toolPaths[name] != nil { Button("自动查找") { prefs.toolPaths[name]=nil;checked[name]=nil; Task { await model.agentSetup.scan(verifyLark:false,agentsOnly:true) } }.help("自动查找命令行工具") }
                 Button(currentChecks.contains(name) ? "检查中…" : "检查 CLI") { check(name,path) }.disabled(currentChecks.contains(name)).help("检查 "+name+" 是否可用")
             }
             note(path.isEmpty ? "未找到可执行文件" : path)

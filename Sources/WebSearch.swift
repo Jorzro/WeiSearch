@@ -372,16 +372,36 @@ private final class WebSearchProcess: @unchecked Sendable {
             environment["HTTPS_PROXY"] = proxy
         }
         process.environment = environment
+        let reader = output.fileHandleForReading
+        let fd = reader.fileDescriptor
+        guard fcntl(fd,F_SETFL,fcntl(fd,F_GETFL) | O_NONBLOCK) != -1 else { throw WebSearchFailure.helper }
         try lock.withLock {
             if cancelled { throw CancellationError() }
             do { try process.run() } catch { throw WebSearchFailure.helper }
         }
-
+        defer {
+            try? reader.close()
+            if process.isRunning { kill(process.processIdentifier,SIGKILL) }
+        }
         try input.fileHandleForWriting.write(contentsOf: request)
         try input.fileHandleForWriting.close()
-        let data = output.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        if lock.withLock({ cancelled }) { throw CancellationError() }
+        // The web helper times out at 19 s. Bound the native wait as well,
+        // including a child that exits without closing its inherited pipes.
+        let deadline = ContinuousClock.now.advanced(by:.seconds(22))
+        var data = Data(), bytes = [UInt8](repeating:0,count:32768)
+        while true {
+            if lock.withLock({ cancelled }) { throw CancellationError() }
+            guard ContinuousClock.now < deadline else { throw WebSearchFailure.timeout }
+            let exited = !process.isRunning
+            let count = Darwin.read(fd,&bytes,bytes.count)
+            if count < 0 && errno == EINTR { continue }
+            if count < 0 && errno != EAGAIN { throw WebSearchFailure.helper }
+            if count > 0 {
+                guard data.count + count <= 8_000_000 else { throw WebSearchFailure.format }
+                data.append(contentsOf:bytes.prefix(count))
+            } else if exited { break }
+            else { Thread.sleep(forTimeInterval:0.025) }
+        }
         guard process.terminationStatus == 0 else { throw WebSearchFailure.helper }
         return data
     }
