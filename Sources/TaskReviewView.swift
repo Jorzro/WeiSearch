@@ -113,7 +113,9 @@ struct TaskReviewView: View {
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(id, forType: .string)
                     }.help(id)
-                    Button("打开原会话") { model.reopen() }.buttonStyle(MainAction()).disabled(model.isSending || !model.canReopenSession)
+                    if model.canReopenSession {
+                        Button("打开原会话") { model.reopen() }.buttonStyle(MainAction()).disabled(model.isSending)
+                    }
                 } else if model.canEditTask {
                     if usable {
                         Button("创建并前往") { model.submit() }.buttonStyle(MainAction())

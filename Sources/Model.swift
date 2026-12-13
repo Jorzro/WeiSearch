@@ -249,7 +249,6 @@ struct QueryContext {
     @Published private(set) var stoppingAgentTask = false
     @Published var sendStatus = ""
     @Published var receipt: String?
-    @Published private var sessionReady = false
     @Published var source: SearchHit?
     @Published var context = QueryContext(question:"",images:[],page:"")
     @Published var shortcutError = ""
@@ -569,7 +568,6 @@ struct QueryContext {
     private func releaseTaskSubmission() {
         // A previous accepted session continues independently of the next draft.
         submitKey = UUID()
-        sessionReady = false
         agentSubmission = nil
         stoppingAgentTask = false
         submittedTask = nil
@@ -625,7 +623,6 @@ struct QueryContext {
                     isSending = false
                 }
             }
-            var opened = false
             do {
                 let id = try await handoff.submit(key: key, agent: agent, executable: exe, workspace: workspace,
                                                   prompt: submission.prompt, images: submission.images, model: model,
@@ -636,21 +633,14 @@ struct QueryContext {
                     guard key == self.submitKey, !Task.isCancelled else { return }
                     self.receipt = id
                     self.isSending = false
-                    self.sendStatus = "\(title) 会话已创建，首轮执行中。"
-                }, onCodexReady: {
-                    guard key == self.submitKey, !Task.isCancelled else { return }
-                    self.sessionReady = true
-                    if self.stage == .prepare, self.canOpenAgentWindow(), self.handoff.openLiveCodex(key: key) {
-                        opened = true
-                        self.dismissForAgent()
-                    }
+                    self.sendStatus = "\(title) 正在执行首轮任务，结束后可继续对话。可最小化等待。"
                 })
                 guard key == submitKey else { return }
                 receipt = id
                 try Task.checkCancellation()
                 agentSubmission = nil
                 sendStatus = "\(title) 首轮已完成，可打开原会话。"
-                if !opened, stage == .prepare, canOpenAgentWindow() {
+                if stage == .prepare, canOpenAgentWindow() {
                     isSending = true
                     await openSubmittedSession(key)
                 }
@@ -668,7 +658,7 @@ struct QueryContext {
     }
     var canOpenAgentWindow: () -> Bool = { true }
     var canStopAgentTask: Bool { agentSubmission != nil }
-    var canReopenSession: Bool { receipt != nil && (!canStopAgentTask || sessionReady) }
+    var canReopenSession: Bool { receipt != nil && !canStopAgentTask }
 
     func stopAgentTask() {
         guard canStopAgentTask, !stoppingAgentTask else { return }
@@ -702,7 +692,7 @@ struct QueryContext {
         do {
             try await handoff.reopen(key: key)
             guard key == submitKey else { return }
-            sendStatus = canStopAgentTask ? "已打开会话，首轮执行中。" : "已请求打开原会话。"
+            sendStatus = "已请求打开原会话。"
             dismissForAgent()
         } catch {
             guard key == submitKey else { return }

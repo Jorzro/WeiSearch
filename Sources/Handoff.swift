@@ -1,5 +1,4 @@
 import CFNetwork
-import SQLite3
 import ImageIO
 import UniformTypeIdentifiers
 import AppKit
@@ -47,27 +46,9 @@ private func useSystemProxyForCodex(_ env: inout [String: String]) {
     env["NO_PROXY"] = ([existing] + local + bypass).filter { !$0.isEmpty }.joined(separator: ",")
 }
 
-/// Some Codex builds publish thread.started before the desktop can display
-/// the first message. Probe only this thread's readiness, never its contents.
-/// Missing or changed local indexes fall back to CLI activity / completion.
-private func codexThreadVisible(_ id: String, home: URL) -> Bool {
-    let index = home.appendingPathComponent("state_5.sqlite")
-    var db: OpaquePointer?
-    defer { sqlite3_close(db) }
-    guard sqlite3_open_v2(index.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else { return false }
-    var statement: OpaquePointer?
-    let query = "SELECT 1 FROM threads WHERE id = ? AND length(first_user_message) > 0"
-    return id.withCString { value in
-        defer { sqlite3_finalize(statement) }
-        return sqlite3_prepare_v2(db, query, -1, &statement, nil) == SQLITE_OK
-            && sqlite3_bind_text(statement, 1, value, -1, nil) == SQLITE_OK && sqlite3_step(statement) == SQLITE_ROW
-    }
-}
-
 @MainActor final class AgentHandoff: ObservableObject {
     private let folder: URL
     private var processes: [UUID: Process] = [:]
-    private var readyToOpen = Set<UUID>()
     var hasActiveTasks: Bool { processes.values.contains { $0.isRunning } }
 
     init(folder: URL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("VibeCoding/Handoffs")) {
@@ -103,8 +84,7 @@ private func codexThreadVisible(_ id: String, home: URL) -> Bool {
     }
     func submit(key: UUID, agent: String, executable: String, workspace: URL, prompt: String, images: [URL], model: String = "", expectedReply: String? = nil,
                 onProgress: @MainActor (String) -> Void = { _ in },
-                onSession: @MainActor (String) -> Void = { _ in },
-                onCodexReady: @MainActor () -> Void = {}) async throws -> String {
+                onSession: @MainActor (String) -> Void = { _ in }) async throws -> String {
         try Task.checkCancellation()
         if FileManager.default.fileExists(atPath: file(key).path) {
             let previous = try record(key)
@@ -192,11 +172,8 @@ private func codexThreadVisible(_ id: String, home: URL) -> Bool {
         try JSONEncoder().encode(entry).write(to: file(key), options: .withoutOverwriting)
         do { try process.run() } catch { try FileManager.default.removeItem(at: file(key)); throw error }
         processes[key] = process
-        defer { processes[key] = nil; readyToOpen.remove(key) }
-        let codexHome = env["CODEX_HOME"].map { URL(fileURLWithPath: $0) }
-            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex")
+        defer { processes[key] = nil }
         var announced = false
-        var hasActivity = false
         var confirmed = false
         var waitingNotice = false
         var reportedError: String?
@@ -210,8 +187,6 @@ private func codexThreadVisible(_ id: String, home: URL) -> Bool {
             let errors = event["errors"] as? [String] ?? []
             let failed = ["error", "turn.failed"].contains(kind) || event["is_error"] as? Bool == true
                 || (kind == "result" && (subtype.hasPrefix("error") || !errors.isEmpty))
-            if tool == .codex, kind.hasPrefix("item."), let item = event["item"] as? [String: Any],
-               let type = item["type"] as? String, type != "error" { hasActivity = true }
             if testing, !failed {
                 if tool == .codex, kind == "item.completed", let item = event["item"] as? [String: Any],
                    item["type"] as? String == "agent_message" { testReply = item["text"] as? String ?? "" }
@@ -261,8 +236,6 @@ private func codexThreadVisible(_ id: String, home: URL) -> Bool {
         // A long first turn is normal. Bound only the wait for a session ID.
         let started = clock.now
         let startupDeadline = started.advanced(by: .seconds(90))
-        var nextProbe = started
-        var indexedAt: ContinuousClock.Instant?
         var pending = Data()
         func readEvents() throws {
             guard let bytes = try outputReader.read(upToCount: 65536), !bytes.isEmpty else { return }
@@ -297,21 +270,6 @@ private func codexThreadVisible(_ id: String, home: URL) -> Bool {
                     announced = true
                     onSession(id)
                 }
-                if tool == .codex, let id = entry.session, !readyToOpen.contains(key), clock.now >= nextProbe {
-                    nextProbe = clock.now.advanced(by: .milliseconds(400))
-                    if indexedAt == nil, !hasActivity, !confirmed,
-                       await Task.detached(operation: { codexThreadVisible(id, home: codexHome) }).value {
-                        indexedAt = clock.now
-                    }
-                    try Task.checkCancellation()
-                    // Desktop can retain the initial snapshot of an exec thread.
-                    // Prefer its first output, but never wait out a long generation.
-                    let ready = indexedAt.map { clock.now >= $0.advanced(by: .seconds(4)) } ?? false
-                    if ready || hasActivity || confirmed {
-                        readyToOpen.insert(key)
-                        onCodexReady()
-                    }
-                }
                 if !waitingNotice, entry.session == nil, clock.now >= started.advanced(by: .seconds(6)) {
                     waitingNotice = true
                     onProgress("等待 \(tool.title) 返回会话编号，请查看是否有系统权限或登录提示。")
@@ -329,7 +287,10 @@ private func codexThreadVisible(_ id: String, home: URL) -> Bool {
                 process.terminate()
                 await Task.detached {
                     try? await Task.sleep(for: .milliseconds(500))
-                    if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+                    if process.isRunning {
+                        kill(process.processIdentifier, SIGKILL)
+                        while process.isRunning { try? await Task.sleep(for: .milliseconds(25)) }
+                    }
                 }.value
             }
             // The CLI can publish the ID between a stop request and termination.
@@ -364,27 +325,18 @@ private func codexThreadVisible(_ id: String, home: URL) -> Bool {
         if tool == .codebuddy { return id.range(of:#"^[A-Za-z0-9][A-Za-z0-9_:-]{0,127}$"#,options:.regularExpression) != nil }
         return UUID(uuidString:id) != nil
     }
-    func openLiveCodex(key: UUID) -> Bool {
-        guard let entry = try? record(key), entry.agent == "codex",
-              let id = entry.session, validSession(id, .codex),
-              let url = URL(string: "codex://threads/" + id),
-              NSWorkspace.shared.urlForApplication(toOpen:url) != nil else { return false }
-        return NSWorkspace.shared.open(url)
-    }
-
     func reopen(key: UUID) async throws {
         let entry = try record(key)
         guard let tool = SetupTool(rawValue:entry.agent), let id = entry.session, validSession(id,tool) else {
             throw failure("提交结果待确认，请在 Agent 历史中查看。")
         }
-        if tool == .codex, processes[key] != nil, !readyToOpen.contains(key) {
-            throw failure("正在准备会话内容，请稍后打开。")
-        }
-        if tool == .codex, openLiveCodex(key: key) { return }
-        // Don't start a competing interactive writer on a live CLI session.
+        // A thread ID and even turn.completed can arrive before the CLI
+        // releases the session. Both the menu and the task view must wait.
         guard processes[key] == nil else {
-            throw failure("会话已创建，首轮仍在命令行执行。结束后可在终端继续。")
+            throw failure("\(tool.title) 仍在执行首轮任务，结束后即可打开原会话。")
         }
+        if tool == .codex, let url = URL(string:"codex://threads/" + id),
+           NSWorkspace.shared.urlForApplication(toOpen:url) != nil, NSWorkspace.shared.open(url) { return }
         let arguments: [String]
         switch tool {
         case .codex: arguments = ["resume",id]
