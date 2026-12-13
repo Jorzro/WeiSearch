@@ -1,0 +1,10 @@
+.DS_Store
+/dist/
+/PROJECT_STATUS.md
+/图标方案/
+node_modules/
+*.app/
+*.xcuserstate
+xcuserdata/
+.env
+.env.*
