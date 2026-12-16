@@ -2,6 +2,10 @@
 
 WeiSearch 是一款原生 macOS 搜索工具，把找资料和创建 Agent 任务连在一起。
 
+**[下载 Mac 版（DMG）](https://github.com/Jorzro/WeiSearch/releases/download/v1.4.33/WeiSearch-1.4.33-macos-arm64.dmg)**　·　[查看所有版本](https://github.com/Jorzro/WeiSearch/releases)　·　[安装说明](#安装)
+
+适用于 Apple 芯片（M 系列）的 Mac，需 macOS 14 或更高版本。
+
 ## 产品特点
 
 - **查飞书云文档，不消耗知识问答额度。** 通过飞书官方 `lark-cli` 检索当前账号有权访问的云文档，正文可读取时会显示命中片段。
@@ -16,17 +20,13 @@ https://github.com/user-attachments/assets/6e35f569-dd7d-4548-a963-78845ad3f9ff
 
 ## 安装
 
-支持 macOS 14 及以上版本。
+1. [下载 DMG](https://github.com/Jorzro/WeiSearch/releases/download/v1.4.33/WeiSearch-1.4.33-macos-arm64.dmg)，双击打开，把 **WeiSearch** 拖到「应用程序」。如果已装旧版，先退出，再在原位置替换。
+2. 从「应用程序」打开 **WeiSearch**。按 `⌃⇧Space`，输入关键词并回车，即可搜索本机文件。
+3. 需要云文档时，点「也在飞书搜」。需要创建任务时，点「选择 Agent」，按提示完成连接测试。
 
-1. 在仓库顶部选择 **Code → Download ZIP**，解压后双击 `安装 WeiSearch.command`。如果 macOS 提示安装命令行工具，确认后继续。
-2. 首次启动后，输入一个文件名或关键词，按回车即可搜索本机资料。以后可在访达中打开 **WeiSearch**。
-3. 需要云文档时，在结果页点「也在飞书搜」。需要创建任务时，点「选择 Agent」，完成连接测试后选用工具。
+**首次打开**　当前版本采用本地签名，尚未经过 Apple 公证。如果 macOS 提示无法验证开发者，请先确认下载来源和文件完整性，再按 [Apple 的说明](https://support.apple.com/zh-cn/102445) 前往「系统设置 → 隐私与安全性」，点「仍要打开」。
 
-也可以在解压目录打开终端，运行以下命令。
-
-```sh
-/bin/bash "安装 WeiSearch.command"
-```
+[发布页](https://github.com/Jorzro/WeiSearch/releases/latest) 也提供编译好的 `macos-arm64.zip` 和 `SHA256SUMS.txt` 校验文件。DMG 和 ZIP 任选一个即可，无需安装 Xcode 或 Node.js。
 
 ## 连接飞书和 Agent
 
@@ -70,7 +70,9 @@ https://github.com/user-attachments/assets/6e35f569-dd7d-4548-a963-78845ad3f9ff
 open dist/WeiSearch.app
 ```
 
-公开分发预编译应用时，使用持有 Developer ID Application 证书的构建机，设置 `WEISEARCH_DEVELOPER_ID` 和 `WEISEARCH_NOTARY_PROFILE` 后执行 `./scripts/build.sh --release`。签名、公证、装订和系统验证通过后，才会输出带版本和芯片架构的 ZIP。分别在目标架构构建并验收。普通构建仅供本机使用。
+运行 `./scripts/package-macos.sh` 可按本机架构构建采用 ad hoc 签名的 DMG、ZIP 和 SHA-256 校验文件，输出到 `dist/` 下的版本目录。
+
+如需 Apple 公证，请配置 Developer ID Application 证书、`WEISEARCH_DEVELOPER_ID` 和 `WEISEARCH_NOTARY_PROFILE`，运行 `./scripts/build.sh --release`。签名、公证、装订和系统验证通过后，脚本会输出包含已公证应用的 ZIP。
 
 ## 开源许可证与署名
 
